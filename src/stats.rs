@@ -17,6 +17,8 @@ pub struct ExtractionStats {
 
     pub large_files_count: u64,
     pub large_files_bytes: u64,
+    pub large_files_duration: Duration,
+    pub small_files_duration: Duration,
 
     pub dirs_count: u64,
     pub symlinks_count: u64,
@@ -44,6 +46,8 @@ impl ExtractionStats {
 
             large_files_count: 0,
             large_files_bytes: 0,
+            large_files_duration: Duration::ZERO,
+            small_files_duration: Duration::ZERO,
 
             dirs_count: 0,
             symlinks_count: 0,
@@ -69,15 +73,19 @@ impl ExtractionStats {
         let effective_mb_s = total_mb / total_secs;
 
         let small_mb = self.small_files_bytes as f64 / (1024.0 * 1024.0);
-        let small_secs = self.stream_duration.as_secs_f64().max(0.001);
+        let small_secs = self.small_files_duration.as_secs_f64().max(0.001);
         let small_mb_s = small_mb / small_secs;
 
         let large_mb = self.large_files_bytes as f64 / (1024.0 * 1024.0);
+        let large_secs = self.large_files_duration.as_secs_f64().max(0.001);
         let large_mb_s = if self.large_files_bytes > 0 {
-            large_mb / small_secs
+            large_mb / large_secs
         } else {
             0.0
         };
+
+        let small_pct = (small_mb / total_mb.max(0.001)) * 100.0;
+        let large_pct = (large_mb / total_mb.max(0.001)) * 100.0;
 
         eprintln!("\n=== Daetar Extraction Statistics ===");
         eprintln!("Target Root:            {}", target_root.display());
@@ -95,12 +103,12 @@ impl ExtractionStats {
 
         eprintln!("\nPayload Breakdown:");
         eprintln!(
-            "  Small Files (< {:.1}MB):  {} files ({:.2} MB, {:.1} MB/s)",
-            big_buffer_mb, self.small_files_count, small_mb, small_mb_s
+            "  Small Files (< {:.1}MB):  {} files ({:.2} MB, {:.1} MB/s, {:.1}%)",
+            big_buffer_mb, self.small_files_count, small_mb, small_mb_s, small_pct
         );
         eprintln!(
-            "  Large Files (>= {:.1}MB): {} files ({:.2} MB, {:.1} MB/s)",
-            big_buffer_mb, self.large_files_count, large_mb, large_mb_s
+            "  Large Files (>= {:.1}MB): {} files ({:.2} MB, {:.1} MB/s, {:.1}%)",
+            big_buffer_mb, self.large_files_count, large_mb, large_mb_s, large_pct
         );
         eprintln!("  Directories:          {} created", self.dirs_count);
         eprintln!(

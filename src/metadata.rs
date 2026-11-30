@@ -3,6 +3,19 @@ use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static IS_ROOT: AtomicBool = AtomicBool::new(false);
+
+/// Detects process privilege level once at startup.
+pub fn init_process_privileges() {
+    let is_root = unsafe { libc::geteuid() == 0 };
+    IS_ROOT.store(is_root, Ordering::Relaxed);
+}
+
+pub fn is_root() -> bool {
+    IS_ROOT.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
@@ -32,24 +45,39 @@ pub struct DirMetadata {
 /// 4. futimens (restore mtime and atime)
 pub fn apply_file_metadata(file: &File, meta: &FileMetadata) -> std::io::Result<()> {
     let raw_fd = file.as_raw_fd();
+    let is_root = is_root();
 
-    // 1. fchown
-    let uid = nix::unistd::Uid::from_raw(meta.uid as u32);
-    let gid = nix::unistd::Gid::from_raw(meta.gid as u32);
-    if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
-        // If not running as root, ignore EPERM for chown
-        if e != nix::errno::Errno::EPERM {
-            return Err(std::io::Error::from_raw_os_error(e as i32));
+    // 1. fchown (UID/GID):
+    // Checked once at startup: when running as root, newly created files are already
+    // owned by root:root (uid=0, gid=0) via O_CREAT.
+    // If the archive entry is also root:root (meta.uid == 0 && meta.gid == 0),
+    // calling fchown is completely redundant and forces the kernel to take inode locks.
+    // We only issue fchown if non-root ownership is requested, or if not running as root.
+    let needs_chown = !is_root || meta.uid != 0 || meta.gid != 0;
+    if needs_chown {
+        let uid = nix::unistd::Uid::from_raw(meta.uid as u32);
+        let gid = nix::unistd::Gid::from_raw(meta.gid as u32);
+        if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
+            // If not running as root, ignore EPERM for chown
+            if e != nix::errno::Errno::EPERM {
+                return Err(std::io::Error::from_raw_os_error(e as i32));
+            }
         }
     }
 
-    // 2. fchmod
-    // Mask to standard permission bits + suid/sgid/sticky (07777)
+    // 2. fchmod:
+    // With umask(0) set at startup, open(O_CREAT, mode) already applied the exact permissions.
+    // On Linux, fchown strips S_ISUID (04000) and S_ISGID (02000).
+    // We only need to call fchmod if:
+    // a) fchown was executed (which might have stripped special bits), OR
+    // b) special bits (setuid, setgid, sticky) are present in the target mode.
     let mode_bits = meta.mode & 0o7777;
-    let mode = nix::sys::stat::Mode::from_bits_truncate(mode_bits);
-    if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
-        if e != nix::errno::Errno::EPERM {
-            return Err(std::io::Error::from_raw_os_error(e as i32));
+    if needs_chown || (mode_bits & 0o7000) != 0 {
+        let mode = nix::sys::stat::Mode::from_bits_truncate(mode_bits);
+        if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
+            if e != nix::errno::Errno::EPERM {
+                return Err(std::io::Error::from_raw_os_error(e as i32));
+            }
         }
     }
 
@@ -163,11 +191,14 @@ pub fn apply_deferred_directory_metadata(mut dirs: Vec<DirMetadata>) -> std::io:
         }
 
         // 1. chown
-        let uid = nix::unistd::Uid::from_raw(dir.uid as u32);
-        let gid = nix::unistd::Gid::from_raw(dir.gid as u32);
-        if let Err(e) = nix::unistd::chown(&dir.path, Some(uid), Some(gid)) {
-            if e != nix::errno::Errno::EPERM {
-                return Err(std::io::Error::from_raw_os_error(e as i32));
+        let is_root = is_root();
+        if !is_root || dir.uid != 0 || dir.gid != 0 {
+            let uid = nix::unistd::Uid::from_raw(dir.uid as u32);
+            let gid = nix::unistd::Gid::from_raw(dir.gid as u32);
+            if let Err(e) = nix::unistd::chown(&dir.path, Some(uid), Some(gid)) {
+                if e != nix::errno::Errno::EPERM {
+                    return Err(std::io::Error::from_raw_os_error(e as i32));
+                }
             }
         }
 

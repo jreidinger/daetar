@@ -123,6 +123,7 @@ reset_target() {
     log_info "Resetting target directory '${TARGET}'..."
     rm -rf "${TARGET:?}"/* "${TARGET:?}"/.[!.]* "${TARGET:?}"/..?* 2>/dev/null || true
     sync
+    sleep 1
 }
 
 STATS_DIR=$(mktemp -d /tmp/daetar-bench-stats.XXXXXX)

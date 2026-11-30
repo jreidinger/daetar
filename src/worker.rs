@@ -116,26 +116,51 @@ impl WorkerPool {
                             payload,
                             metadata,
                         } => {
-                            if let Some(parent) = dest_path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
+                            // Optimistic file creation:
+                            // In deployment workflows (e.g. freshly formatted targets or clean deployments),
+                            // parent directories already exist and destination files do not exist yet.
+                            // We attempt direct open/creation with exact mode bits in O_CREAT.
+                            // This eliminates hundreds of thousands of redundant unlink() and stat() syscalls.
+                            // Only if creation fails (e.g. parent missing or existing stale symlink/file)
+                            // do we fall back to creating the parent directory, unlinking the destination, and retrying.
+                            use std::os::unix::fs::OpenOptionsExt;
+                            let mode_bits = metadata.mode & 0o7777;
 
-                            // Remove existing file or symlink if present to prevent EEXIST/EACCES
-                            let _ = std::fs::remove_file(&dest_path);
-
-                            let mut file = match File::create(&dest_path) {
+                            let mut file = match std::fs::OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(true)
+                                .mode(mode_bits)
+                                .open(&dest_path)
+                            {
                                 Ok(f) => f,
-                                Err(e) => {
-                                    let err = std::io::Error::new(
-                                        e.kind(),
-                                        format!("Failed to create file '{:?}': {}", dest_path, e),
-                                    );
-                                    eprintln!("daetar: {}", err);
-                                    pool.return_chunks(payload.handles());
-                                    err_flag.store(true, Ordering::SeqCst);
-                                    *err_store.lock().unwrap() =
-                                        Some(std::io::Error::new(err.kind(), err.to_string()));
-                                    return Err(err);
+                                Err(_) => {
+                                    // Fallback path: ensure parent directory exists and remove existing stale file/symlink
+                                    if let Some(parent) = dest_path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let _ = std::fs::remove_file(&dest_path);
+                                    match std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .create(true)
+                                        .truncate(true)
+                                        .mode(mode_bits)
+                                        .open(&dest_path)
+                                    {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            let err = std::io::Error::new(
+                                                e.kind(),
+                                                format!("Failed to create file '{:?}': {}", dest_path, e),
+                                            );
+                                            eprintln!("daetar: {}", err);
+                                            pool.return_chunks(payload.handles());
+                                            err_flag.store(true, Ordering::SeqCst);
+                                            *err_store.lock().unwrap() =
+                                                Some(std::io::Error::new(err.kind(), err.to_string()));
+                                            return Err(err);
+                                        }
+                                    }
                                 }
                             };
 
@@ -158,6 +183,12 @@ impl WorkerPool {
                                 }
 
                                 let _ = file.flush();
+
+                                // Advise kernel to initiate asynchronous writeback to storage immediately
+                                let raw_fd = file.as_raw_fd();
+                                unsafe {
+                                    libc::posix_fadvise(raw_fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                                }
                             }
 
                             if let Err(e) = apply_file_metadata(&file, &metadata) {

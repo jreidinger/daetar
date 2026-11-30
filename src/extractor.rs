@@ -57,7 +57,7 @@ impl<'a> Extractor<'a> {
             .unwrap_or(4);
         let parallel_workers = self.cli.workers.unwrap_or_else(|| (cpus / 2).clamp(2, 16));
         let rotary_workers = if self.mount_table.has_rotational_mount() {
-            self.cli.workers.unwrap_or(2)
+            self.cli.workers.unwrap_or(1)
         } else {
             0
         };
@@ -174,6 +174,7 @@ impl<'a> Extractor<'a> {
                     self.stats.large_files_count += 1;
                     self.stats.large_files_bytes += size;
 
+                    let large_start = Instant::now();
                     let written = fast_path.stream_file(
                         &mut entry,
                         size,
@@ -182,6 +183,7 @@ impl<'a> Extractor<'a> {
                         target_tx,
                         file_meta,
                     )?;
+                    self.stats.large_files_duration += large_start.elapsed();
                     self.stats.bytes_written += written;
                 } else {
                     // Small File: Buffer into fixed 64 KiB chunks and dispatch to worker pool
@@ -246,6 +248,10 @@ impl<'a> Extractor<'a> {
         }
 
         self.stats.stream_duration = stream_start.elapsed();
+        self.stats.small_files_duration = self
+            .stats
+            .stream_duration
+            .saturating_sub(self.stats.large_files_duration);
 
         // Phase 2 Finalization: Drop channel senders so workers exit their receive loops, then drain
         drop(parallel_tx);
