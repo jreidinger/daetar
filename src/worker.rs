@@ -1,0 +1,300 @@
+use crossbeam_channel::{bounded, Sender};
+use std::fs::File;
+use std::io::{IoSlice, Write};
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use crate::buffer_pool::ChunkPool;
+use crate::metadata::apply_file_metadata;
+use crate::task::ExtractTask;
+
+pub struct WorkerRing {
+    ring: Option<io_uring::IoUring>,
+}
+
+impl WorkerRing {
+    pub fn try_new(depth: u32) -> Self {
+        let ring = io_uring::IoUring::new(depth).ok();
+        Self { ring }
+    }
+
+    pub fn write_vectored(&mut self, file: &mut File, slices: &[&[u8]]) -> std::io::Result<()> {
+        let total_expected: usize = slices.iter().map(|s| s.len()).sum();
+        if total_expected == 0 {
+            return Ok(());
+        }
+
+        if let Some(ref mut ring) = self.ring {
+            let fd = io_uring::types::Fd(file.as_raw_fd());
+            let mut iovecs: Vec<libc::iovec> = slices
+                .iter()
+                .map(|s| libc::iovec {
+                    iov_base: s.as_ptr() as *mut libc::c_void,
+                    iov_len: s.len(),
+                })
+                .collect();
+            let writev_e = io_uring::opcode::Writev::new(
+                fd,
+                iovecs.as_mut_ptr() as *const _,
+                iovecs.len() as _,
+            )
+            .build()
+            .user_data(1);
+
+            unsafe {
+                if ring.submission().push(&writev_e).is_ok() {
+                    let _ = ring.submit_and_wait(1);
+                    if let Some(cqe) = ring.completion().next() {
+                        let res = cqe.result();
+                        if res >= 0 && res as usize == total_expected {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Standard POSIX fallback
+        let mut io_slices: Vec<IoSlice<'_>> = slices.iter().map(|s| IoSlice::new(s)).collect();
+        let mut slice_ref = io_slices.as_mut_slice();
+        while !slice_ref.is_empty() {
+            let n = file.write_vectored(slice_ref)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "Vectored write wrote 0 bytes",
+                ));
+            }
+            IoSlice::advance_slices(&mut slice_ref, n);
+        }
+        Ok(())
+    }
+}
+
+pub struct WorkerPool {
+    handles: Vec<JoinHandle<std::io::Result<()>>>,
+    has_error: Arc<AtomicBool>,
+    last_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+}
+
+impl WorkerPool {
+    /// Spawns a pool of `worker_count` threads reading from a bounded channel of `channel_depth`
+    pub fn spawn(
+        worker_count: usize,
+        channel_depth: usize,
+        chunk_pool: Arc<ChunkPool>,
+        enable_io_uring: bool,
+    ) -> (Self, Sender<ExtractTask>) {
+        let (sender, receiver) = bounded::<ExtractTask>(channel_depth);
+        let has_error = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(std::sync::Mutex::new(None));
+        let mut handles = Vec::with_capacity(worker_count);
+
+        for _ in 0..worker_count {
+            let rx = receiver.clone();
+            let pool = Arc::clone(&chunk_pool);
+            let err_flag = Arc::clone(&has_error);
+            let err_store = Arc::clone(&last_error);
+
+            let handle = thread::spawn(move || -> std::io::Result<()> {
+                let mut worker_ring = if enable_io_uring {
+                    WorkerRing::try_new(32)
+                } else {
+                    WorkerRing { ring: None }
+                };
+
+                while let Ok(task) = rx.recv() {
+                    if err_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    match task {
+                        ExtractTask::SmallFile {
+                            dest_path,
+                            payload,
+                            metadata,
+                        } => {
+                            if let Some(parent) = dest_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+
+                            // Remove existing file or symlink if present to prevent EEXIST/EACCES
+                            let _ = std::fs::remove_file(&dest_path);
+
+                            let mut file = match File::create(&dest_path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    let err = std::io::Error::new(
+                                        e.kind(),
+                                        format!("Failed to create file '{:?}': {}", dest_path, e),
+                                    );
+                                    eprintln!("daetar: {}", err);
+                                    pool.return_chunks(payload.handles());
+                                    err_flag.store(true, Ordering::SeqCst);
+                                    *err_store.lock().unwrap() =
+                                        Some(std::io::Error::new(err.kind(), err.to_string()));
+                                    return Err(err);
+                                }
+                            };
+
+                            let handles = payload.handles();
+                            let slices: Vec<&[u8]> =
+                                handles.iter().map(|&h| pool.get_slice(h)).collect();
+
+                            if !slices.is_empty() {
+                                if let Err(e) = worker_ring.write_vectored(&mut file, &slices) {
+                                    let err = std::io::Error::new(
+                                        e.kind(),
+                                        format!("Failed to write payload to '{:?}': {}", dest_path, e),
+                                    );
+                                    eprintln!("daetar: {}", err);
+                                    pool.return_chunks(handles);
+                                    err_flag.store(true, Ordering::SeqCst);
+                                    *err_store.lock().unwrap() =
+                                        Some(std::io::Error::new(err.kind(), err.to_string()));
+                                    return Err(err);
+                                }
+
+                                let _ = file.flush();
+                            }
+
+                            if let Err(e) = apply_file_metadata(&file, &metadata) {
+                                let err = std::io::Error::new(
+                                    e.kind(),
+                                    format!("Failed to apply metadata on '{:?}': {}", dest_path, e),
+                                );
+                                eprintln!("daetar: {}", err);
+                                pool.return_chunks(handles);
+                                err_flag.store(true, Ordering::SeqCst);
+                                *err_store.lock().unwrap() =
+                                    Some(std::io::Error::new(err.kind(), err.to_string()));
+                                return Err(err);
+                            }
+
+                            drop(file);
+                            pool.return_chunks(handles);
+                        }
+                        ExtractTask::FinalizeBigFile { file, metadata } => {
+                            if let Err(e) = apply_file_metadata(&file, &metadata) {
+                                let err = std::io::Error::new(
+                                    e.kind(),
+                                    format!("Failed to apply metadata on big file: {}", e),
+                                );
+                                eprintln!("daetar: {}", err);
+                                err_flag.store(true, Ordering::SeqCst);
+                                *err_store.lock().unwrap() =
+                                    Some(std::io::Error::new(err.kind(), err.to_string()));
+                                return Err(err);
+                            }
+                            drop(file);
+                        }
+                    }
+                }
+                Ok(())
+            });
+
+            handles.push(handle);
+        }
+
+        let pool = Self {
+            handles,
+            has_error,
+            last_error,
+        };
+
+        (pool, sender)
+    }
+
+    pub fn take_error(&self) -> Option<std::io::Error> {
+        self.last_error.lock().unwrap().take()
+    }
+
+    /// Drains the worker pool, awaiting completion of all in-flight tasks
+    pub fn drain(self) -> std::io::Result<()> {
+        let mut first_err = None;
+        for handle in self.handles {
+            match handle.join() {
+                Ok(res) => {
+                    if let Err(e) = res {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "Worker thread panicked during extraction",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = first_err {
+            Err(e)
+        } else if let Some(e) = self.last_error.lock().unwrap().take() {
+            Err(e)
+        } else if self.has_error.load(Ordering::SeqCst) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "Worker thread encountered an error",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer_pool::ChunkHandle;
+    use crate::metadata::FileMetadata;
+    use crate::task::TaskPayload;
+    use std::collections::HashMap;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_worker_pool_execution() {
+        let dir = tempdir().unwrap();
+        let target_file = dir.path().join("small_worker_test.txt");
+
+        let chunk_pool = ChunkPool::new(8, 64 * 1024);
+        let chunk_id = chunk_pool.checkout();
+        unsafe {
+            let slice = chunk_pool.get_slice_mut(chunk_id);
+            slice[0..11].copy_from_slice(b"worker data");
+        }
+
+        let handle = ChunkHandle {
+            chunk_id,
+            len: 11,
+        };
+        let (pool, tx) = WorkerPool::spawn(2, 16, Arc::clone(&chunk_pool), false);
+
+        let task = ExtractTask::SmallFile {
+            dest_path: target_file.clone(),
+            payload: TaskPayload::Single(handle),
+            metadata: FileMetadata {
+                uid: 1000,
+                gid: 1000,
+                mode: 0o644,
+                mtime: 1700000000,
+                atime: None,
+                xattrs: HashMap::new(),
+            },
+        };
+
+        tx.send(task).unwrap();
+        drop(tx);
+        pool.drain().unwrap();
+
+        assert!(target_file.is_file());
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"worker data");
+        assert_eq!(chunk_pool.active_checkouts(), 0);
+    }
+}

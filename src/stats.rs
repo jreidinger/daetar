@@ -1,0 +1,132 @@
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ExtractionStats {
+    pub start_time: Instant,
+    pub discovery_duration: Duration,
+    pub stream_duration: Duration,
+    pub drain_duration: Duration,
+    pub symlink_duration: Duration,
+    pub dir_meta_duration: Duration,
+
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+
+    pub small_files_count: u64,
+    pub small_files_bytes: u64,
+
+    pub large_files_count: u64,
+    pub large_files_bytes: u64,
+
+    pub dirs_count: u64,
+    pub symlinks_count: u64,
+    pub fat_symlink_copies_count: u64,
+
+    pub backpressure_stall_duration: Duration,
+    pub upstream_starvation_duration: Duration,
+}
+
+impl ExtractionStats {
+    pub fn new() -> Self {
+        Self {
+            start_time: Instant::now(),
+            discovery_duration: Duration::ZERO,
+            stream_duration: Duration::ZERO,
+            drain_duration: Duration::ZERO,
+            symlink_duration: Duration::ZERO,
+            dir_meta_duration: Duration::ZERO,
+
+            bytes_read: 0,
+            bytes_written: 0,
+
+            small_files_count: 0,
+            small_files_bytes: 0,
+
+            large_files_count: 0,
+            large_files_bytes: 0,
+
+            dirs_count: 0,
+            symlinks_count: 0,
+            fat_symlink_copies_count: 0,
+
+            backpressure_stall_duration: Duration::ZERO,
+            upstream_starvation_duration: Duration::ZERO,
+        }
+    }
+
+    pub fn print_summary(
+        &self,
+        target_root: &std::path::Path,
+        memory_limit_desc: &str,
+        big_buffer_mb: f64,
+        mount_summary: &str,
+        workers_summary: &str,
+    ) {
+        let total_duration = self.start_time.elapsed();
+        let total_bytes = self.bytes_written;
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let total_secs = total_duration.as_secs_f64().max(0.001);
+        let effective_mb_s = total_mb / total_secs;
+
+        let small_mb = self.small_files_bytes as f64 / (1024.0 * 1024.0);
+        let small_secs = self.stream_duration.as_secs_f64().max(0.001);
+        let small_mb_s = small_mb / small_secs;
+
+        let large_mb = self.large_files_bytes as f64 / (1024.0 * 1024.0);
+        let large_mb_s = if self.large_files_bytes > 0 {
+            large_mb / small_secs
+        } else {
+            0.0
+        };
+
+        eprintln!("\n=== Daetar Extraction Statistics ===");
+        eprintln!("Target Root:            {}", target_root.display());
+        eprintln!("Active Mounts:          {}", mount_summary);
+        eprintln!("Memory Budget:          {}", memory_limit_desc);
+        eprintln!("Worker Threads:         {}", workers_summary);
+
+        eprintln!("\nPhase Durations:");
+        eprintln!("  Discovery & Setup:    {:?}", self.discovery_duration);
+        eprintln!("  Stream Ingestion:     {:?}", self.stream_duration);
+        eprintln!("  Worker Pool Drain:    {:?}", self.drain_duration);
+        eprintln!("  Deferred FAT Copies:  {:?}", self.symlink_duration);
+        eprintln!("  Directory Metadata:   {:?}", self.dir_meta_duration);
+        eprintln!("  Total Elapsed:        {:?}", total_duration);
+
+        eprintln!("\nPayload Breakdown:");
+        eprintln!(
+            "  Small Files (< {:.1}MB):  {} files ({:.2} MB, {:.1} MB/s)",
+            big_buffer_mb, self.small_files_count, small_mb, small_mb_s
+        );
+        eprintln!(
+            "  Large Files (>= {:.1}MB): {} files ({:.2} MB, {:.1} MB/s)",
+            big_buffer_mb, self.large_files_count, large_mb, large_mb_s
+        );
+        eprintln!("  Directories:          {} created", self.dirs_count);
+        eprintln!(
+            "  Symlinks:             {} ({} resolved to FAT)",
+            self.symlinks_count, self.fat_symlink_copies_count
+        );
+        eprintln!(
+            "  Total Extracted:      {:.2} MB ({:.1} MB/s effective)",
+            total_mb, effective_mb_s
+        );
+
+        if self.stream_duration > Duration::ZERO {
+            let stream_secs = self.stream_duration.as_secs_f64();
+            let stall_pct = (self.backpressure_stall_duration.as_secs_f64() / stream_secs) * 100.0;
+            let starve_pct = (self.upstream_starvation_duration.as_secs_f64() / stream_secs) * 100.0;
+
+            eprintln!("\nPipeline Diagnostics:");
+            eprintln!(
+                "  Backpressure Stall:   {:?} ({:.1}% of stream time - storage limited)",
+                self.backpressure_stall_duration, stall_pct
+            );
+            eprintln!(
+                "  Upstream Starvation:  {:?} ({:.1}% of stream time - decompressor limited)",
+                self.upstream_starvation_duration, starve_pct
+            );
+        }
+        eprintln!("====================================\n");
+    }
+}
