@@ -1,4 +1,20 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+pub struct OpCounters {
+    pub files_created: AtomicU64,
+    pub files_create_retried: AtomicU64,
+    pub write_calls: AtomicU64,
+    pub fchown_calls: AtomicU64,
+    pub fchown_skipped: AtomicU64,
+    pub fchmod_calls: AtomicU64,
+    pub fchmod_skipped: AtomicU64,
+    pub fsetxattr_calls: AtomicU64,
+    pub futimens_calls: AtomicU64,
+    pub hard_links_created: AtomicU64,
+}
 
 #[derive(Debug, Clone)]
 pub struct ExtractionStats {
@@ -26,6 +42,8 @@ pub struct ExtractionStats {
 
     pub backpressure_stall_duration: Duration,
     pub upstream_starvation_duration: Duration,
+
+    pub ops: Arc<OpCounters>,
 }
 
 impl ExtractionStats {
@@ -55,6 +73,8 @@ impl ExtractionStats {
 
             backpressure_stall_duration: Duration::ZERO,
             upstream_starvation_duration: Duration::ZERO,
+
+            ops: Arc::new(OpCounters::default()),
         }
     }
 
@@ -135,6 +155,45 @@ impl ExtractionStats {
                 self.upstream_starvation_duration, starve_pct
             );
         }
+
+        let ops = &self.ops;
+        let created = ops.files_created.load(Ordering::Relaxed);
+        let retried = ops.files_create_retried.load(Ordering::Relaxed);
+        let direct = created.saturating_sub(retried);
+        let fchown_done = ops.fchown_calls.load(Ordering::Relaxed);
+        let fchown_skip = ops.fchown_skipped.load(Ordering::Relaxed);
+        let fchmod_done = ops.fchmod_calls.load(Ordering::Relaxed);
+        let fchmod_skip = ops.fchmod_skipped.load(Ordering::Relaxed);
+
+        eprintln!("\nOperation & Syscall Counters:");
+        eprintln!(
+            "  Files Created:        {} ({} direct O_CREAT|O_EXCL, {} retried)",
+            created, direct, retried
+        );
+        eprintln!(
+            "  Write Calls:          {}",
+            ops.write_calls.load(Ordering::Relaxed)
+        );
+        eprintln!(
+            "  fchown Calls:         {} ({} skipped for root:root)",
+            fchown_done, fchown_skip
+        );
+        eprintln!(
+            "  fchmod Calls:         {} ({} skipped for standard modes)",
+            fchmod_done, fchmod_skip
+        );
+        eprintln!(
+            "  fsetxattr Calls:      {}",
+            ops.fsetxattr_calls.load(Ordering::Relaxed)
+        );
+        eprintln!(
+            "  futimens Calls:       {}",
+            ops.futimens_calls.load(Ordering::Relaxed)
+        );
+        eprintln!(
+            "  Hard Links Created:   {}",
+            ops.hard_links_created.load(Ordering::Relaxed)
+        );
         eprintln!("====================================\n");
     }
 }

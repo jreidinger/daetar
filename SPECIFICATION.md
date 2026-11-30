@@ -240,6 +240,15 @@ Payload Breakdown:
 Pipeline Diagnostics:
   Backpressure Stall:   142.10 ms (2.8% of stream time - storage limited)
   Upstream Starvation:  1.21 s   (24.0% of stream time - decompressor limited)
+
+Operation & Syscall Counters:
+  Files Created:        118,426 (118,426 direct O_CREAT|O_EXCL, 0 retried)
+  Write Calls:          118,120
+  fchown Calls:         180 (118,246 skipped for root:root)
+  fchmod Calls:         210 (118,216 skipped for standard modes)
+  fsetxattr Calls:      25
+  futimens Calls:       118,426
+  Hard Links Created:   4,210
 ====================================
 ```
 

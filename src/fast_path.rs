@@ -38,12 +38,23 @@ impl FastPathStreamer {
 
         use std::os::unix::fs::OpenOptionsExt;
         let mode_bits = metadata.mode & 0o7777;
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = match std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(mode_bits)
-            .open(dest_path)?;
+            .open(dest_path)
+        {
+            Ok(f) => f,
+            Err(_) => {
+                let _ = std::fs::remove_file(dest_path);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(mode_bits)
+                    .open(dest_path)?
+            }
+        };
 
         // Extent Pre-allocation: prevents fragmentation and guarantees contiguous blocks
         if supports_fallocate && file_size > 0 {

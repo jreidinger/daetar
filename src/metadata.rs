@@ -1,3 +1,4 @@
+use crate::stats::OpCounters;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
@@ -43,7 +44,11 @@ pub struct DirMetadata {
 /// 2. fchmod (preserving S_ISUID, S_ISGID, S_ISVTX)
 /// 3. fsetxattr (SELinux contexts, file capabilities, user xattrs)
 /// 4. futimens (restore mtime and atime)
-pub fn apply_file_metadata(file: &File, meta: &FileMetadata) -> std::io::Result<()> {
+pub fn apply_file_metadata(
+    file: &File,
+    meta: &FileMetadata,
+    ops: Option<&OpCounters>,
+) -> std::io::Result<()> {
     let raw_fd = file.as_raw_fd();
     let is_root = is_root();
 
@@ -55,6 +60,9 @@ pub fn apply_file_metadata(file: &File, meta: &FileMetadata) -> std::io::Result<
     // We only issue fchown if non-root ownership is requested, or if not running as root.
     let needs_chown = !is_root || meta.uid != 0 || meta.gid != 0;
     if needs_chown {
+        if let Some(o) = ops {
+            o.fchown_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let uid = nix::unistd::Uid::from_raw(meta.uid as u32);
         let gid = nix::unistd::Gid::from_raw(meta.gid as u32);
         if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
@@ -63,6 +71,8 @@ pub fn apply_file_metadata(file: &File, meta: &FileMetadata) -> std::io::Result<
                 return Err(std::io::Error::from_raw_os_error(e as i32));
             }
         }
+    } else if let Some(o) = ops {
+        o.fchown_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
     // 2. fchmod:
@@ -72,28 +82,41 @@ pub fn apply_file_metadata(file: &File, meta: &FileMetadata) -> std::io::Result<
     // a) fchown was executed (which might have stripped special bits), OR
     // b) special bits (setuid, setgid, sticky) are present in the target mode.
     let mode_bits = meta.mode & 0o7777;
-    if needs_chown || (mode_bits & 0o7000) != 0 {
+    let needs_chmod = needs_chown || (mode_bits & 0o7000) != 0;
+    if needs_chmod {
+        if let Some(o) = ops {
+            o.fchmod_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let mode = nix::sys::stat::Mode::from_bits_truncate(mode_bits);
         if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
             if e != nix::errno::Errno::EPERM {
                 return Err(std::io::Error::from_raw_os_error(e as i32));
             }
         }
+    } else if let Some(o) = ops {
+        o.fchmod_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
     // 3. fsetxattr (if any xattrs are present)
-    for (key, val) in &meta.xattrs {
-        // Use xattr crate or libc fsetxattr
-        if let Err(e) = set_fd_xattr(raw_fd, key, val) {
-            // Ignore ENOTSUP / EOPNOTSUPP (e.g. filesystem without xattr support like FAT) or EPERM
-            let raw_err = e.raw_os_error().unwrap_or(0);
-            if raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP && raw_err != libc::EPERM {
-                return Err(e);
+    if !meta.xattrs.is_empty() {
+        if let Some(o) = ops {
+            o.fsetxattr_calls
+                .fetch_add(meta.xattrs.len() as u64, Ordering::Relaxed);
+        }
+        for (key, val) in &meta.xattrs {
+            if let Err(e) = set_fd_xattr(raw_fd, key, val) {
+                let raw_err = e.raw_os_error().unwrap_or(0);
+                if raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP && raw_err != libc::EPERM {
+                    return Err(e);
+                }
             }
         }
     }
 
     // 4. futimens (restore timestamps)
+    if let Some(o) = ops {
+        o.futimens_calls.fetch_add(1, Ordering::Relaxed);
+    }
     let atime_sec = meta.atime.unwrap_or(meta.mtime);
     let atime_system = if atime_sec >= 0 {
         std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(atime_sec as u64)
@@ -293,7 +316,7 @@ mod tests {
             xattrs: HashMap::new(),
         };
 
-        apply_file_metadata(&file, &meta).unwrap();
+        apply_file_metadata(&file, &meta, None).unwrap();
         drop(file);
 
         let stat = std::fs::metadata(&file_path).unwrap();

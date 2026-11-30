@@ -30,12 +30,16 @@ pub fn handle_symlink_entry(
     mtime: i64,
 ) -> std::io::Result<bool> {
     if supports_symlinks {
-        // Normal POSIX mount: create symlink directly
-        if let Some(parent) = link_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // Optimistic symlink creation:
+        // Attempt symlink creation directly. Only if it fails (e.g. existing stale symlink or missing parent)
+        // do we remove the existing entry or ensure parent directory, avoiding 24,000+ phantom unlink() calls.
+        if let Err(_) = symlink(raw_target, link_path) {
+            if let Some(parent) = link_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(link_path);
+            symlink(raw_target, link_path)?;
         }
-        let _ = std::fs::remove_file(link_path);
-        symlink(raw_target, link_path)?;
         return Ok(true);
     }
 
@@ -129,7 +133,7 @@ pub fn resolve_deferred_fat_symlinks(
                 atime: None,
                 xattrs: std::collections::HashMap::new(),
             };
-            let _ = apply_file_metadata(&file, &meta);
+            let _ = apply_file_metadata(&file, &meta, None);
         }
 
         resolved_count += 1;

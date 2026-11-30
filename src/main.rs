@@ -84,7 +84,7 @@ fn main() -> ExitCode {
                 let cpus = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
                 let parallel_workers = cli.workers.unwrap_or_else(|| (cpus / 2).clamp(2, 16));
                 let rotary_workers = if mount_table.has_rotational_mount() {
-                    cli.workers.unwrap_or(1)
+                    cli.workers.unwrap_or(2)
                 } else {
                     0
                 };

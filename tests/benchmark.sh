@@ -121,7 +121,7 @@ fi
 
 reset_target() {
     log_info "Resetting target directory '${TARGET}'..."
-    rm -rf "${TARGET:?}"/* "${TARGET:?}"/.[!.]* "${TARGET:?}"/..?* 2>/dev/null || true
+    rm -rf "${TARGET:?}"/* "${TARGET:?}"/.[!.]* "${TARGET:?}"/..?* 2>/dev/null
     sync
     sleep 1
 }

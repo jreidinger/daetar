@@ -57,7 +57,7 @@ impl<'a> Extractor<'a> {
             .unwrap_or(4);
         let parallel_workers = self.cli.workers.unwrap_or_else(|| (cpus / 2).clamp(2, 16));
         let rotary_workers = if self.mount_table.has_rotational_mount() {
-            self.cli.workers.unwrap_or(1)
+            self.cli.workers.unwrap_or(2)
         } else {
             0
         };
@@ -68,6 +68,7 @@ impl<'a> Extractor<'a> {
             self.budget.parallel_channel_depth,
             std::sync::Arc::clone(&chunk_pool),
             true, // enable io_uring with automatic fallback
+            std::sync::Arc::clone(&self.stats.ops),
         );
 
         let (rotary_pool, rotary_tx) = if rotary_workers > 0 {
@@ -76,6 +77,7 @@ impl<'a> Extractor<'a> {
                 self.budget.rotary_channel_depth,
                 std::sync::Arc::clone(&chunk_pool),
                 false, // rotary uses standard sequential POSIX writes
+                std::sync::Arc::clone(&self.stats.ops),
             );
             (Some(pool), Some(tx))
         } else {
@@ -125,6 +127,12 @@ impl<'a> Extractor<'a> {
             } else if entry_type.is_symlink() {
                 if let Some(target) = entry.link_name()? {
                     self.stats.symlinks_count += 1;
+                    if let Some(parent) = dest_path.parent() {
+                        if last_parent_dir.as_deref() != Some(parent) {
+                            std::fs::create_dir_all(parent)?;
+                            last_parent_dir = Some(parent.to_path_buf());
+                        }
+                    }
                     handle_symlink_entry(
                         &self.cli.target,
                         &dest_path,
@@ -173,6 +181,8 @@ impl<'a> Extractor<'a> {
                     // Large File Fast-Path: Double-buffered streaming + fallocate
                     self.stats.large_files_count += 1;
                     self.stats.large_files_bytes += size;
+                    self.stats.ops.files_created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.stats.ops.write_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                     let large_start = Instant::now();
                     let written = fast_path.stream_file(
@@ -271,6 +281,7 @@ impl<'a> Extractor<'a> {
             }
             let _ = std::fs::remove_file(&link_path);
             std::fs::hard_link(&target_path, &link_path)?;
+            self.stats.ops.hard_links_created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         // Phase 3 Finalization: Resolve deferred FAT symlinks
