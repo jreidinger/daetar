@@ -414,3 +414,91 @@ fn test_zero_byte_file_extraction() {
     assert!(config.is_file());
     assert_eq!(std::fs::read(&config).unwrap(), content);
 }
+
+#[test]
+fn test_reextraction_over_dirty_target() {
+    let target_dir = tempdir().unwrap();
+    let target_path = target_dir.path().to_path_buf();
+
+    // Pre-populate target with conflicting files, symlinks, and directories:
+    // 1. A directory where the archive has a file
+    std::fs::create_dir_all(target_path.join("app/data")).unwrap();
+    // 2. A regular file where the archive has a directory
+    std::fs::create_dir_all(target_path.join("app/docs")).unwrap();
+    std::fs::write(target_path.join("app/docs/sub"), b"stale file blocking dir").unwrap();
+    // 3. A stale symlink where the archive has a hard link
+    std::os::unix::fs::symlink("nonexistent", target_path.join("app/link")).unwrap();
+
+    // Create tar archive with:
+    // - directory 'app/docs/sub' (conflicts with stale file)
+    // - regular file 'app/data' (conflicts with stale directory)
+    // - regular file 'app/orig'
+    // - hard link 'app/link' -> 'app/orig' (conflicts with stale symlink)
+    let mut tar_builder = tar::Builder::new(Vec::new());
+
+    let mut dir_header = tar::Header::new_gnu();
+    dir_header.set_entry_type(tar::EntryType::Directory);
+    dir_header.set_size(0);
+    dir_header.set_mode(0o755);
+    dir_header.set_cksum();
+    tar_builder
+        .append_data(&mut dir_header, "app/docs/sub/", Cursor::new(Vec::new()))
+        .unwrap();
+
+    let content = b"new file replacing directory\n";
+    let mut file_header = tar::Header::new_gnu();
+    file_header.set_entry_type(tar::EntryType::Regular);
+    file_header.set_size(content.len() as u64);
+    file_header.set_mode(0o644);
+    file_header.set_cksum();
+    tar_builder
+        .append_data(&mut file_header, "app/data", Cursor::new(content.to_vec()))
+        .unwrap();
+
+    let orig_content = b"original file for hard link\n";
+    let mut orig_header = tar::Header::new_gnu();
+    orig_header.set_entry_type(tar::EntryType::Regular);
+    orig_header.set_size(orig_content.len() as u64);
+    orig_header.set_mode(0o644);
+    orig_header.set_cksum();
+    tar_builder
+        .append_data(&mut orig_header, "app/orig", Cursor::new(orig_content.to_vec()))
+        .unwrap();
+
+    let mut hard_header = tar::Header::new_gnu();
+    hard_header.set_entry_type(tar::EntryType::Link);
+    hard_header.set_size(0);
+    hard_header.set_mode(0o644);
+    hard_header.set_link_name("app/orig").unwrap();
+    hard_header.set_cksum();
+    tar_builder
+        .append_data(&mut hard_header, "app/link", Cursor::new(Vec::new()))
+        .unwrap();
+
+    let tar_bytes = tar_builder.into_inner().unwrap();
+
+    let cli = Cli {
+        target: target_path.clone(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "auto".to_string(),
+        workers: Some(2),
+        io_profile: IoProfileMode::Auto,
+        stats: true,
+    };
+
+    let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+    let mount_table = daetar::profiler::MountTable::discover(&cli.target, cli.io_profile).unwrap();
+    let stats = ExtractionStats::new();
+
+    let extractor = Extractor::new(&cli, &budget, &mount_table, stats);
+    let final_stats = extractor.extract(Cursor::new(tar_bytes)).unwrap();
+
+    assert_eq!(final_stats.dirs_count, 1);
+    assert_eq!(final_stats.small_files_count, 2);
+
+    assert!(target_path.join("app/docs/sub").is_dir());
+    assert!(target_path.join("app/data").is_file());
+    assert_eq!(std::fs::read(target_path.join("app/data")).unwrap(), content);
+    assert!(target_path.join("app/link").is_file());
+    assert_eq!(std::fs::read(target_path.join("app/link")).unwrap(), orig_content);
+}

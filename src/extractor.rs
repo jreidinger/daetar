@@ -112,7 +112,16 @@ impl<'a> Extractor<'a> {
 
             if entry_type.is_dir() {
                 // Directories: Eagerly create with permissive mode, defer metadata
-                std::fs::create_dir_all(&dest_path)?;
+                if let Err(e) = std::fs::create_dir(&dest_path) {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        if !dest_path.is_dir() {
+                            let _ = std::fs::remove_file(&dest_path);
+                            std::fs::create_dir(&dest_path)?;
+                        }
+                    } else {
+                        std::fs::create_dir_all(&dest_path)?;
+                    }
+                }
                 self.stats.dirs_count += 1;
 
                 self.deferred_dirs.push(DirMetadata {
@@ -276,11 +285,23 @@ impl<'a> Extractor<'a> {
 
         // Phase 2.5 Finalization: Resolve deferred hard links (now that all regular files are committed to disk)
         for (link_path, target_path) in self.deferred_hard_links {
-            if let Some(parent) = link_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Err(e) = std::fs::hard_link(&target_path, &link_path) {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    if link_path.is_dir() {
+                        let _ = std::fs::remove_dir_all(&link_path);
+                    } else {
+                        let _ = std::fs::remove_file(&link_path);
+                    }
+                    std::fs::hard_link(&target_path, &link_path)?;
+                } else if e.kind() == std::io::ErrorKind::NotFound {
+                    if let Some(parent) = link_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::hard_link(&target_path, &link_path)?;
+                } else {
+                    return Err(e);
+                }
             }
-            let _ = std::fs::remove_file(&link_path);
-            std::fs::hard_link(&target_path, &link_path)?;
             self.stats.ops.hard_links_created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 

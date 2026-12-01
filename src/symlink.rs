@@ -33,12 +33,22 @@ pub fn handle_symlink_entry(
         // Optimistic symlink creation:
         // Attempt symlink creation directly. Only if it fails (e.g. existing stale symlink or missing parent)
         // do we remove the existing entry or ensure parent directory, avoiding 24,000+ phantom unlink() calls.
-        if let Err(_) = symlink(raw_target, link_path) {
-            if let Some(parent) = link_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        if let Err(e) = symlink(raw_target, link_path) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                if link_path.is_dir() {
+                    let _ = std::fs::remove_dir_all(link_path);
+                } else {
+                    let _ = std::fs::remove_file(link_path);
+                }
+                symlink(raw_target, link_path)?;
+            } else if e.kind() == std::io::ErrorKind::NotFound {
+                if let Some(parent) = link_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                symlink(raw_target, link_path)?;
+            } else {
+                return Err(e);
             }
-            let _ = std::fs::remove_file(link_path);
-            symlink(raw_target, link_path)?;
         }
         return Ok(true);
     }

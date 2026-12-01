@@ -46,7 +46,11 @@ impl FastPathStreamer {
         {
             Ok(f) => f,
             Err(_) => {
-                let _ = std::fs::remove_file(dest_path);
+                if dest_path.is_dir() {
+                    let _ = std::fs::remove_dir_all(dest_path);
+                } else {
+                    let _ = std::fs::remove_file(dest_path);
+                }
                 std::fs::OpenOptions::new()
                     .write(true)
                     .create(true)

@@ -1,7 +1,10 @@
 use crossbeam_channel::{bounded, Sender};
 use std::fs::File;
 use std::io::{IoSlice, Write};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -9,6 +12,29 @@ use std::thread::{self, JoinHandle};
 use crate::buffer_pool::ChunkPool;
 use crate::metadata::apply_file_metadata;
 use crate::task::{ExtractTask, TaskPayload};
+
+struct ParentDirCache {
+    path: PathBuf,
+    file: File,
+}
+
+fn with_filename_cstr<F, R>(filename: &std::ffi::OsStr, f: F) -> std::io::Result<R>
+where
+    F: FnOnce(&std::ffi::CStr) -> std::io::Result<R>,
+{
+    let bytes = filename.as_bytes();
+    if bytes.len() < 255 {
+        let mut buf = [0u8; 256];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[bytes.len()] = 0;
+        let cstr = unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=bytes.len()]) };
+        f(cstr)
+    } else {
+        let cstr = std::ffi::CString::new(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        f(&cstr)
+    }
+}
 
 pub struct WorkerRing {
     ring: Option<io_uring::IoUring>,
@@ -107,6 +133,8 @@ impl WorkerPool {
                     WorkerRing { ring: None }
                 };
 
+                let mut dir_cache: Option<ParentDirCache> = None;
+
                 while let Ok(task) = rx.recv() {
                     if err_flag.load(Ordering::Relaxed) {
                         break;
@@ -118,34 +146,55 @@ impl WorkerPool {
                             payload,
                             metadata,
                         } => {
-                            // Optimistic file creation via O_CREAT | O_EXCL (create_new):
-                            // In deployment workflows (e.g. freshly formatted targets or clean deployments),
-                            // parent directories already exist and destination files do not exist yet.
-                            // We attempt direct open/creation using create_new(true) with exact mode bits.
-                            // Unlike create(true).truncate(true) which triggers kernel do_truncate() and
-                            // xfs_bunmapi_range() extent unmapping transactions (consuming 15.76% of CPU on XFS),
-                            // create_new(true) allocates fresh extents directly with zero extent unmapping overhead.
-                            // If creation fails (e.g. existing stale symlink or missing parent directory),
-                            // we fall back to ensuring the parent directory, unlinking the destination, and retrying.
-                            use std::os::unix::fs::OpenOptionsExt;
                             let mode_bits = metadata.mode & 0o7777;
 
-                            let mut file = match std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .mode(mode_bits)
-                                .open(&dest_path)
-                            {
-                                Ok(f) => {
+                            // Fast Path: openat with cached parent directory file descriptor.
+                            // In tar archives, files are heavily clustered by directory (e.g. usr/lib64/python3.10/*).
+                            // Caching the parent dir_fd and using openat() reduces Linux VFS path traversal
+                            // from 8+ path components to 1 single component, slashing path_openat CPU overhead by up to 8x.
+                            let fast_file = if let (Some(parent), Some(filename)) = (dest_path.parent(), dest_path.file_name()) {
+                                if dir_cache.as_ref().map(|c| c.path.as_path()) != Some(parent) {
+                                    dir_cache = File::open(parent).ok().map(|file| ParentDirCache {
+                                        path: parent.to_path_buf(),
+                                        file,
+                                    });
+                                }
+
+                                if let Some(ref cache) = dir_cache {
+                                    let dir_fd = cache.file.as_raw_fd();
+                                    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC;
+                                    with_filename_cstr(filename, |cstr| {
+                                        let raw_fd = unsafe {
+                                            libc::openat(dir_fd, cstr.as_ptr(), flags, mode_bits as libc::mode_t)
+                                        };
+                                        if raw_fd >= 0 {
+                                            Ok(unsafe { File::from_raw_fd(raw_fd) })
+                                        } else {
+                                            Err(std::io::Error::last_os_error())
+                                        }
+                                    }).ok()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            let mut file = match fast_file {
+                                Some(f) => {
                                     op_counters.files_created.fetch_add(1, Ordering::Relaxed);
                                     f
                                 }
-                                Err(_) => {
-                                    // Fallback path: ensure parent directory exists and remove existing stale file/symlink
+                                None => {
+                                    // Fallback path: ensure parent directory exists and remove existing stale file/symlink/dir
                                     if let Some(parent) = dest_path.parent() {
                                         let _ = std::fs::create_dir_all(parent);
                                     }
-                                    let _ = std::fs::remove_file(&dest_path);
+                                    if dest_path.is_dir() {
+                                        let _ = std::fs::remove_dir_all(&dest_path);
+                                    } else {
+                                        let _ = std::fs::remove_file(&dest_path);
+                                    }
                                     match std::fs::OpenOptions::new()
                                         .write(true)
                                         .create(true)
@@ -156,6 +205,7 @@ impl WorkerPool {
                                         Ok(f) => {
                                             op_counters.files_created.fetch_add(1, Ordering::Relaxed);
                                             op_counters.files_create_retried.fetch_add(1, Ordering::Relaxed);
+                                            dir_cache = None;
                                             f
                                         }
                                         Err(e) => {
