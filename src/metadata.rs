@@ -1,5 +1,6 @@
 use crate::rootfs::RootDir;
 use crate::stats::OpCounters;
+use crate::timestamp::Timestamp;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
@@ -54,8 +55,7 @@ pub struct FileMetadata {
     pub uid: u64,
     pub gid: u64,
     pub mode: u32,
-    pub mtime: i64,
-    pub atime: Option<i64>,
+    pub mtime: Timestamp,
     pub xattrs: HashMap<String, Vec<u8>>,
     pub policy: PermissionPolicy,
 }
@@ -66,8 +66,7 @@ pub struct DirMetadata {
     pub uid: u64,
     pub gid: u64,
     pub mode: u32,
-    pub mtime: i64,
-    pub atime: Option<i64>,
+    pub mtime: Timestamp,
     pub xattrs: HashMap<String, Vec<u8>>,
     pub policy: PermissionPolicy,
 }
@@ -77,15 +76,6 @@ fn id_u32(value: u64, what: &str) -> std::io::Result<u32> {
     u32::try_from(value).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} {value} is out of range"))
     })
-}
-
-/// Converts seconds since the epoch (possibly negative) to a `SystemTime`.
-fn system_time(secs: i64) -> std::time::SystemTime {
-    if secs >= 0 {
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
-    } else {
-        std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(secs.unsigned_abs())
-    }
 }
 
 /// Applies metadata to an open regular file in the strict kernel sequence:
@@ -166,12 +156,9 @@ pub fn apply_file_metadata(
     if let Some(o) = ops {
         o.futimens_calls.fetch_add(1, Ordering::Relaxed);
     }
-    let atime_system = system_time(meta.atime.unwrap_or(meta.mtime));
-    let mtime_system = system_time(meta.mtime);
-
-    let times = std::fs::FileTimes::new()
-        .set_accessed(atime_system)
-        .set_modified(mtime_system);
+    // Like GNU tar, access time is set to the modification time.
+    let when = meta.mtime.to_system_time();
+    let times = std::fs::FileTimes::new().set_accessed(when).set_modified(when);
     if let Err(e) = file.set_times(times) {
         let raw_err = e.raw_os_error().unwrap_or(0);
         if !meta.policy.tolerates(raw_err) {
@@ -189,7 +176,7 @@ pub struct NodeMetadata {
     pub gid: u64,
     /// `None` for symlinks, whose permission bits are meaningless on Linux.
     pub mode: Option<u32>,
-    pub mtime: i64,
+    pub mtime: Timestamp,
     pub policy: PermissionPolicy,
 }
 
@@ -217,7 +204,7 @@ pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata)
         tolerate(chmodat(&dir, name, Mode::from_bits_truncate((mode & 0o7777) as _), AtFlags::empty()))?;
     }
 
-    let ts = rustix::fs::Timespec { tv_sec: meta.mtime, tv_nsec: 0 };
+    let ts = rustix::fs::Timespec { tv_sec: meta.mtime.sec, tv_nsec: meta.mtime.nsec as _ };
     let times = Timestamps { last_access: ts, last_modification: ts };
     tolerate(utimensat(&dir, name, &times, AtFlags::SYMLINK_NOFOLLOW))
 }
@@ -314,8 +301,8 @@ pub fn apply_deferred_directory_metadata(
 
         // 4. futimens (restores directory mtime and atime last!)
         let times = std::fs::FileTimes::new()
-            .set_accessed(system_time(dir.atime.unwrap_or(dir.mtime)))
-            .set_modified(system_time(dir.mtime));
+            .set_accessed(dir.mtime.to_system_time())
+            .set_modified(dir.mtime.to_system_time());
         if let Err(e) = file.set_times(times) {
             let raw_err = e.raw_os_error().unwrap_or(0);
             if !dir.policy.tolerates(raw_err) {
@@ -325,31 +312,6 @@ pub fn apply_deferred_directory_metadata(
     }
 
     Ok(())
-}
-
-/// Parses PAX extended attributes from a tar entry, extracting security.selinux, capabilities, etc.
-pub fn parse_pax_xattrs<R: std::io::Read>(entry: &mut tar::Entry<R>) -> HashMap<String, Vec<u8>> {
-    let mut xattrs = HashMap::new();
-
-    if let Ok(Some(exts)) = entry.pax_extensions() {
-        for ext in exts.flatten() {
-            if let Ok(key) = ext.key() {
-                // SCHILY.xattr.<name> or LIBARCHIVE.xattr.<name>
-                let attr_name = if let Some(stripped) = key.strip_prefix("SCHILY.xattr.") {
-                    stripped
-                } else if let Some(stripped) = key.strip_prefix("LIBARCHIVE.xattr.") {
-                    stripped
-                } else {
-                    continue;
-                };
-
-                let val = ext.value_bytes();
-                xattrs.insert(attr_name.to_string(), val.to_vec());
-            }
-        }
-    }
-
-    xattrs
 }
 
 #[cfg(test)]
@@ -368,8 +330,7 @@ mod tests {
             uid: 1000,
             gid: 1000,
             mode: 0o644,
-            mtime: 1700000000,
-            atime: Some(1700000000),
+            mtime: Timestamp::from_secs(1700000000),
             xattrs: HashMap::new(),
             policy: PermissionPolicy::Tolerant,
         };
@@ -395,8 +356,7 @@ mod tests {
                 uid: 1000,
                 gid: 1000,
                 mode: 0o750,
-                mtime: 1700000000,
-                atime: None,
+                mtime: Timestamp::from_secs(1700000000),
                 xattrs: HashMap::new(),
                 policy: PermissionPolicy::Tolerant,
             },
@@ -405,8 +365,7 @@ mod tests {
                 uid: 1000,
                 gid: 1000,
                 mode: 0o700,
-                mtime: 1700000010,
-                atime: None,
+                mtime: Timestamp::from_secs(1700000010),
                 xattrs: HashMap::new(),
                 policy: PermissionPolicy::Tolerant,
             },
@@ -431,11 +390,11 @@ mod tests {
         std::fs::write(&target, b"x").unwrap();
         std::fs::File::open(&target)
             .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(system_time(1_000_000_000)))
+            .set_times(std::fs::FileTimes::new().set_modified(Timestamp::from_secs(1_000_000_000).to_system_time()))
             .unwrap();
         std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
 
-        let meta = NodeMetadata { uid: 0, gid: 0, mode: None, mtime: 1_700_000_000, policy: PermissionPolicy::Tolerant };
+        let meta = NodeMetadata { uid: 0, gid: 0, mode: None, mtime: Timestamp::from_secs(1_700_000_000), policy: PermissionPolicy::Tolerant };
         apply_nofollow_metadata(&root, &dir.path().join("link"), &meta).unwrap();
 
         let link_mtime = std::fs::symlink_metadata(dir.path().join("link")).unwrap().mtime();
@@ -449,7 +408,7 @@ mod tests {
         let root = RootDir::open(dir.path()).unwrap();
         root.mknod(&dir.path().join("pipe"), crate::rootfs::NodeKind::Fifo, 0o600, 0, 0).unwrap();
 
-        let meta = NodeMetadata { uid: 0, gid: 0, mode: Some(0o660), mtime: 1_700_000_000, policy: PermissionPolicy::Tolerant };
+        let meta = NodeMetadata { uid: 0, gid: 0, mode: Some(0o660), mtime: Timestamp::from_secs(1_700_000_000), policy: PermissionPolicy::Tolerant };
         apply_nofollow_metadata(&root, &dir.path().join("pipe"), &meta).unwrap();
 
         let st = std::fs::symlink_metadata(dir.path().join("pipe")).unwrap();
@@ -469,8 +428,7 @@ mod tests {
             uid: 0,
             gid: 0,
             mode: 0o644,
-            mtime: 0,
-            atime: None,
+            mtime: Timestamp::from_secs(0),
             xattrs: HashMap::new(),
             policy: PermissionPolicy::Tolerant,
         };

@@ -390,6 +390,7 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timestamp::Timestamp;
     use crate::buffer_pool::ChunkPool;
     use crate::metadata::FileMetadata;
     use crate::task::TaskPayload;
@@ -417,8 +418,7 @@ mod tests {
                 uid: 1000,
                 gid: 1000,
                 mode: 0o644,
-                mtime: 1700000000,
-                atime: None,
+                mtime: Timestamp::from_secs(1700000000),
                 xattrs: HashMap::new(),
                 policy: Default::default(),
             },

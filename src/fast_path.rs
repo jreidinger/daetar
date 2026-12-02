@@ -92,6 +92,7 @@ impl FastPathStreamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timestamp::Timestamp;
     use crossbeam_channel::bounded;
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -127,8 +128,7 @@ mod tests {
             uid: 1000,
             gid: 1000,
             mode: 0o644,
-            mtime: 1700000000,
-            atime: None,
+            mtime: Timestamp::from_secs(1700000000),
             xattrs: HashMap::new(),
             policy: Default::default(),
         };

@@ -9,6 +9,8 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::timestamp::Timestamp;
+
 // Byte ranges of the numeric fields inside the 512-byte header block (POSIX ustar layout,
 // shared by the GNU and V7 formats).
 const MODE: Range<usize> = 100..108;
@@ -22,7 +24,7 @@ pub struct EntryAttrs {
     pub uid: u64,
     pub gid: u64,
     pub mode: u32,
-    pub mtime: i64,
+    pub mtime: Timestamp,
 }
 
 /// Reads the numeric attributes of `header` (the entry at `path`, used for error messages).
@@ -33,12 +35,12 @@ pub fn read_attrs(header: &tar::Header, path: &Path) -> io::Result<EntryAttrs> {
         uid: field(header.uid(), &raw[UID], "uid", path)?,
         gid: field(header.gid(), &raw[GID], "gid", path)?,
         mode: field(header.mode().map(u64::from), &raw[MODE], "mode", path)? as u32,
-        mtime: i64::try_from(mtime).map_err(|_| {
+        mtime: Timestamp::from_secs(i64::try_from(mtime).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("mtime {mtime} of '{}' is out of range", path.display()),
             )
-        })?,
+        })?),
     })
 }
 
@@ -70,7 +72,7 @@ mod tests {
     #[test]
     fn well_formed_fields_are_read() {
         let a = read_attrs(&header_with(|_| {}), Path::new("f")).unwrap();
-        assert_eq!(a, EntryAttrs { uid: 1234, gid: 5678, mode: 0o4755, mtime: 1_700_000_000 });
+        assert_eq!(a, EntryAttrs { uid: 1234, gid: 5678, mode: 0o4755, mtime: Timestamp::from_secs(1_700_000_000) });
     }
 
     #[test]
@@ -82,7 +84,7 @@ mod tests {
                 }
             });
             let a = read_attrs(&h, Path::new("f")).unwrap();
-            assert_eq!(a, EntryAttrs { uid: 0, gid: 0, mode: 0, mtime: 0 });
+            assert_eq!(a, EntryAttrs { uid: 0, gid: 0, mode: 0, mtime: Timestamp::from_secs(0) });
         }
     }
 

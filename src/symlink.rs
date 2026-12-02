@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::FatSymlinkPolicy;
 use crate::metadata::{apply_file_metadata, FileMetadata};
 use crate::rootfs::RootDir;
+use crate::timestamp::Timestamp;
 
 #[derive(Debug, Clone)]
 pub struct DeferredFatSymlink {
@@ -11,7 +12,7 @@ pub struct DeferredFatSymlink {
     pub uid: u64,
     pub gid: u64,
     pub mode: u32,
-    pub mtime: i64,
+    pub mtime: Timestamp,
 }
 
 /// Handles a symlink entry during archive parsing according to filesystem capability and policy.
@@ -27,7 +28,7 @@ pub fn handle_symlink_entry(
     uid: u64,
     gid: u64,
     mode: u32,
-    mtime: i64,
+    mtime: Timestamp,
 ) -> std::io::Result<bool> {
     if supports_symlinks {
         // Jailed creation: parents are resolved inside the root and an existing entry is replaced.
@@ -113,7 +114,6 @@ pub fn resolve_deferred_fat_symlinks(
             gid: item.gid,
             mode: item.mode,
             mtime: item.mtime,
-            atime: None,
             xattrs: std::collections::HashMap::new(),
             // FAT cannot store ownership; other failures are real errors.
             policy: crate::metadata::PermissionPolicy::Tolerant,
@@ -151,7 +151,7 @@ mod tests {
             uid: 0,
             gid: 0,
             mode: 0o755,
-            mtime: 1700000000,
+            mtime: Timestamp::from_secs(1700000000),
         }];
 
         let root = RootDir::open(target_root).unwrap();
@@ -176,7 +176,7 @@ mod tests {
             uid: 0,
             gid: 0,
             mode: 0o755,
-            mtime: 1700000000,
+            mtime: Timestamp::from_secs(1700000000),
         }];
 
         let root = RootDir::open(target_root).unwrap();

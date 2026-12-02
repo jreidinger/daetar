@@ -265,7 +265,7 @@ Operation & Syscall Counters:
 | `D` dumpdir | Directory; listing body ignored. |
 | `V` volume label | Skipped. |
 | PAX `x`, GNU `L`/`K` | Consumed by the `tar` iterator and applied to the next entry; never extracted as files. |
-| PAX global `g` | Skipped for now. Planned: overlay global `mtime`/`uid`/`gid`/xattr under per-entry records, as GNU tar does. |
+| PAX `x`/`g` records | `uid`, `gid`, `mtime` (nanoseconds) and xattrs override header fields: local record, then global, then header. See decisions below. |
 
 **Decisions and rationale**
 
@@ -274,6 +274,7 @@ Operation & Syscall Counters:
 * **`openat2` is mandatory; there is no fallback.** A manual component-by-component resolver is exactly the code that hides TOCTOU bugs. `RootDir::open` panics with a "Linux 5.6+ required" message (also when a container seccomp profile blocks `openat2`).
 * **Dangling in-root symlinks fail, they do not escape.** `escape -> /host/path` resolves to `<target>/host/path`; if that does not exist, entries below the link error out.
 * **Header numeric fields follow GNU tar (`header.rs`).** Verified against GNU tar 1.35: an all-NUL/space `uid`/`gid`/`mode`/`mtime` is 0, garbage is an error. The `tar` crate rejects both, and the old `unwrap_or(0)` hid corruption. We read through the crate and treat a failure as 0 only when the raw field is blank. Garbage aborts with the entry and field named (GNU continues and exits 2; guessing a mode or owner would be a security risk). uid/gid are checked to fit 32 bits instead of being truncated with `as u32`.
+* **PAX overlay follows GNU tar (`pax.rs`, `timestamp.rs`).** The `tar` crate applies only a local PAX `uid`/`gid`/`size`; it ignores PAX `mtime` (sub-second times are lost), xattrs and every global header. daetar reads the records itself: `uid`, `gid`, `mtime` (`Timestamp { sec, nsec }`, floored for negative values) and `SCHILY.xattr.*`/`LIBARCHIVE.xattr.*`; later global headers replace earlier values key by key; local beats global beats header. Malformed records are errors naming the entry. `uname`/`gname` are not resolved (numeric ids, like `--numeric-owner`, since the build host's passwd is meaningless on the target), and `atime` is set to `mtime`. `path`/`linkpath`/`size` stay with the `tar` crate.
 * **Permission errors are decided per mount (`PermissionPolicy`).** `MountEntry::supports_ownership` is false for FAT-family, iso9660, udf and network filesystems (FAT `chown` fails with `EPERM` even for root; NFS may squash root). `EPERM` is tolerated when not root or on such mounts and is a hard error for root on every other mount; `ENOTSUP`/`EOPNOTSUPP` is always tolerated. The policy travels with each entry's metadata (`FileMetadata`/`DirMetadata`/`NodeMetadata`), so all metadata paths share one rule. Rejected alternative: tolerating `EPERM` unconditionally, which would let a root deployment silently produce wrong ownership on ext4/xfs.
 * **Symlinks and special nodes carry their own metadata.** Ownership and mtime are applied to the entry itself via `chownat`/`utimensat(AT_SYMLINK_NOFOLLOW)` through the jailed parent fd, never to the link target; nodes also get their exact mode.
 * **Directories are created `0755` and finalized at stream end** in reverse depth order; the process runs with `umask(0)`, so `mkdir` modes are exact.

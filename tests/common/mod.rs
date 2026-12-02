@@ -87,6 +87,19 @@ impl TarBuilder {
         self
     }
 
+    /// Global PAX header (`g`): defaults for every entry that follows.
+    pub fn pax_global(self, records: &[(&str, &str)]) -> Self {
+        self.typed("pax_global_header", tar::EntryType::XGlobalHeader, &pax_body(records), 0o644)
+    }
+
+    /// Local PAX header (`x`) describing only the next entry.
+    pub fn pax_local(mut self, records: &[(&str, &str)]) -> Self {
+        self.inner
+            .append_pax_extensions(records.iter().map(|(k, v)| (*k, v.as_bytes())))
+            .unwrap();
+        self
+    }
+
     pub fn build(self) -> Vec<u8> {
         self.inner.into_inner().unwrap()
     }
@@ -109,4 +122,18 @@ pub fn extract(target: &Path, tar_bytes: Vec<u8>) -> std::io::Result<ExtractionS
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
     let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
     Extractor::new(&cli, &budget, &mounts, ExtractionStats::new()).extract(Cursor::new(tar_bytes))
+}
+
+/// Encodes PAX records, `"<len> <key>=<value>\n"` where `len` counts the whole record.
+pub fn pax_body(records: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in records {
+        let rest = format!(" {key}={value}\n");
+        let mut len = rest.len() + 1;
+        while format!("{len}{rest}").len() != len {
+            len = format!("{len}{rest}").len();
+        }
+        out.extend_from_slice(format!("{len}{rest}").as_bytes());
+    }
+    out
 }

@@ -57,7 +57,7 @@ Reference behavior is **GNU `tar -x`**. Where GNU tar and the Rust `tar` crate d
 | `D` (GNU dumpdir) | Directory; the dump listing is ignored | GNU tar. The `tar` crate would create a file. |
 | `V` (volume label) | Ignored, no file | GNU tar. The `tar` crate would create an empty file. |
 | PAX `x`, GNU `L`/`K` | Applied to the following entry | All references agree. |
-| PAX global `g` | Currently ignored (as in the `tar` crate). **Planned:** apply global `mtime`/`uid`/`gid`/xattr to following entries, local records winning (GNU tar) | Rare in practice (`git archive` only emits `comment`). |
+| PAX `x` / global `g` records | `uid`, `gid`, `mtime` (nanosecond precision) and `SCHILY.xattr.*`/`LIBARCHIVE.xattr.*` override the header fields. Precedence is local record, then global, then header (GNU tar). Other keys are ignored | The `tar` crate ignores global headers and sub-second `mtime`. Names (`uname`/`gname`) are not looked up: ids stay numeric, like `tar --numeric-owner`. Access time is set to the modification time. |
 
 An existing file, symlink or directory at an entry's path is replaced (directories recursively, never following symlinks).
 

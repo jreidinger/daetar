@@ -62,7 +62,7 @@ fn continuous_and_unknown_typeflags_are_regular_files() {
 fn pax_global_header_is_not_extracted_as_a_file() {
     let target = tempdir().unwrap();
     let tar = TarBuilder::new()
-        .typed("pax_global_header", EntryType::XGlobalHeader, b"20 comment=hello\n\0\0\0", 0o644)
+        .pax_global(&[("comment", "hello")])
         .file("real.txt", b"data", 0o644)
         .build();
 

@@ -9,9 +9,10 @@ use crate::buffer_pool::{Chunk, ChunkPool};
 use crate::cli::Cli;
 use crate::fast_path::FastPathStreamer;
 use crate::header::{read_attrs, EntryAttrs};
+use crate::pax::PaxRecords;
 use crate::memory::MemoryBudget;
 use crate::metadata::{
-    apply_deferred_directory_metadata, apply_nofollow_metadata, parse_pax_xattrs, DirMetadata,
+    apply_deferred_directory_metadata, apply_nofollow_metadata, DirMetadata,
     FileMetadata, NodeMetadata, PermissionPolicy,
 };
 use crate::profiler::{MountIoProfile, MountTable};
@@ -130,6 +131,7 @@ impl<'a> Extractor<'a> {
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries()?;
         let mut last_parent_dir: Option<std::path::PathBuf> = None;
+        let mut global_pax = PaxRecords::default();
 
         for entry_res in entries {
             // Abort promptly once a worker has failed instead of reading the rest of the stream.
@@ -151,6 +153,13 @@ impl<'a> Extractor<'a> {
                 continue;
             }
 
+            // A global PAX header changes the defaults for every entry that follows.
+            if entry_type.is_pax_global_extensions() {
+                let records = PaxRecords::from_entry(&mut entry, std::path::Path::new("<global PAX header>"))?;
+                global_pax.merge_global(records);
+                continue;
+            }
+
             // PAX/GNU extension records describe other entries and carry no file of their own
             // (the tar crate has already applied the per-entry ones).
             if entry_type.is_pax_global_extensions()
@@ -164,12 +173,13 @@ impl<'a> Extractor<'a> {
             let size = entry.size();
 
             let raw_path = entry.path()?.to_path_buf();
-            let EntryAttrs { uid, gid, mode, mtime } = read_attrs(entry.header(), &raw_path)?;
+            // Header fields, overridden by global then local PAX records (GNU tar precedence).
+            let header_attrs = read_attrs(entry.header(), &raw_path)?;
+            let local_pax = PaxRecords::from_entry(&mut entry, &raw_path)?;
+            let (EntryAttrs { uid, gid, mode, mtime }, xattrs) = global_pax.resolve(local_pax, header_attrs);
             let dest_path = sanitize_archive_path(&self.cli.target, &raw_path).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
             })?;
-
-            let xattrs = parse_pax_xattrs(&mut entry);
 
             // Longest-Prefix Mount Route Lookup
             let target_mount = self.mount_table.route(&dest_path);
@@ -188,7 +198,6 @@ impl<'a> Extractor<'a> {
                     gid,
                     mode,
                     mtime,
-                    atime: None,
                     xattrs,
                     policy,
                 });
@@ -279,7 +288,6 @@ impl<'a> Extractor<'a> {
                     gid,
                     mode,
                     mtime,
-                    atime: None,
                     xattrs,
                     policy,
                 };

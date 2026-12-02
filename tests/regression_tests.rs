@@ -9,6 +9,7 @@ use common::{extract, TarBuilder};
 use daetar::buffer_pool::ChunkPool;
 use daetar::metadata::FileMetadata;
 use daetar::stats::OpCounters;
+use daetar::timestamp::Timestamp;
 use daetar::task::{ExtractTask, TaskPayload};
 use daetar::worker::WorkerPool;
 use tempfile::tempdir;
@@ -75,8 +76,7 @@ fn failed_worker_returns_queued_chunks() {
         uid: 0,
         gid: 0,
         mode: 0o644,
-        mtime: 0,
-        atime: None,
+        mtime: Timestamp::from_secs(0),
         xattrs: HashMap::new(),
         policy: Default::default(),
     };
