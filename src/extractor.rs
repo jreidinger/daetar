@@ -1,5 +1,8 @@
 use smallvec::SmallVec;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::Read;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::buffer_pool::{ChunkHandle, ChunkPool, CHUNK_SIZE};
@@ -16,6 +19,14 @@ use crate::symlink::{handle_symlink_entry, resolve_deferred_fat_symlinks, Deferr
 use crate::task::{ExtractTask, TaskPayload};
 use crate::worker::WorkerPool;
 
+fn hash_directory(parent: &Path, num_workers: usize) -> usize {
+    if num_workers <= 1 {
+        return 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    parent.hash(&mut hasher);
+    (hasher.finish() as usize) % num_workers
+}
 pub struct Extractor<'a> {
     cli: &'a Cli,
     budget: &'a MemoryBudget,
@@ -62,8 +73,8 @@ impl<'a> Extractor<'a> {
             0
         };
 
-        // 3. Spawn Parallel and Rotary Worker Pools
-        let (parallel_pool, parallel_tx) = WorkerPool::spawn(
+        // 3. Spawn Parallel and Rotary Worker Pools with Dedicated Channels
+        let (parallel_pool, parallel_txs) = WorkerPool::spawn(
             parallel_workers,
             self.budget.parallel_channel_depth,
             std::sync::Arc::clone(&chunk_pool),
@@ -71,15 +82,15 @@ impl<'a> Extractor<'a> {
             std::sync::Arc::clone(&self.stats.ops),
         );
 
-        let (rotary_pool, rotary_tx) = if rotary_workers > 0 {
-            let (pool, tx) = WorkerPool::spawn(
+        let (rotary_pool, rotary_txs) = if rotary_workers > 0 {
+            let (pool, txs) = WorkerPool::spawn(
                 rotary_workers,
                 self.budget.rotary_channel_depth,
                 std::sync::Arc::clone(&chunk_pool),
                 false, // rotary uses standard sequential POSIX writes
                 std::sync::Arc::clone(&self.stats.ops),
             );
-            (Some(pool), Some(tx))
+            (Some(pool), Some(txs))
         } else {
             (None, None)
         };
@@ -171,10 +182,21 @@ impl<'a> Extractor<'a> {
                     }
                 }
 
-                // Select target channel: rotary channel for HDD/NFS, else parallel channel
+                // Select target worker channel using directory-affinity hashing:
+                // Routing all files within the same directory to the same worker thread eliminates
+                // Linux kernel directory inode lock (down_write(&dir->i_rwsem)) contention across threads.
                 let target_tx = match target_mount.io_profile {
-                    MountIoProfile::Sequential => rotary_tx.as_ref().unwrap_or(&parallel_tx),
-                    MountIoProfile::Parallel => &parallel_tx,
+                    MountIoProfile::Sequential => {
+                        let txs = rotary_txs.as_ref().unwrap_or(&parallel_txs);
+                        let parent = dest_path.parent().unwrap_or(&dest_path);
+                        let idx = hash_directory(parent, txs.len());
+                        &txs[idx]
+                    }
+                    MountIoProfile::Parallel => {
+                        let parent = dest_path.parent().unwrap_or(&dest_path);
+                        let idx = hash_directory(parent, parallel_txs.len());
+                        &parallel_txs[idx]
+                    }
                 };
 
                 let file_meta = FileMetadata {
@@ -193,13 +215,21 @@ impl<'a> Extractor<'a> {
                     self.stats.ops.files_created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.stats.ops.write_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+                    let big_file_tx = match target_mount.io_profile {
+                        MountIoProfile::Sequential => {
+                            let txs = rotary_txs.as_ref().unwrap_or(&parallel_txs);
+                            &txs[0]
+                        }
+                        MountIoProfile::Parallel => &parallel_txs[0],
+                    };
+
                     let large_start = Instant::now();
                     let written = fast_path.stream_file(
                         &mut entry,
                         size,
                         &dest_path,
                         target_mount.supports_fallocate,
-                        target_tx,
+                        big_file_tx,
                         file_meta,
                     )?;
                     self.stats.large_files_duration += large_start.elapsed();
@@ -273,8 +303,8 @@ impl<'a> Extractor<'a> {
             .saturating_sub(self.stats.large_files_duration);
 
         // Phase 2 Finalization: Drop channel senders so workers exit their receive loops, then drain
-        drop(parallel_tx);
-        drop(rotary_tx);
+        drop(parallel_txs);
+        drop(rotary_txs);
 
         let drain_start = Instant::now();
         parallel_pool.drain()?;

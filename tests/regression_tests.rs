@@ -1,0 +1,96 @@
+//! Regression tests for security and robustness defects found in the code review.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use common::{extract, TarBuilder};
+use daetar::buffer_pool::{ChunkHandle, ChunkPool};
+use daetar::metadata::FileMetadata;
+use daetar::stats::OpCounters;
+use daetar::task::{ExtractTask, TaskPayload};
+use daetar::worker::WorkerPool;
+use tempfile::tempdir;
+
+/// An archive symlink pointing outside `--target` must never let a later entry write there.
+fn assert_symlink_escape_blocked(link_target: &str, outside: &std::path::Path) {
+    let target = tempdir().unwrap();
+    let tar = TarBuilder::new()
+        .symlink("escape", link_target)
+        .file("escape/pwned.txt", b"owned", 0o644)
+        .build();
+
+    // Extraction may either fail or confine the write inside the root; it must not escape.
+    let _ = extract(target.path(), tar);
+
+    assert!(
+        !outside.join("pwned.txt").exists(),
+        "file was written outside --target through symlink -> {link_target}"
+    );
+}
+
+#[test]
+fn symlinked_parent_with_absolute_target_does_not_escape() {
+    let outside = tempdir().unwrap();
+    assert_symlink_escape_blocked(outside.path().to_str().unwrap(), outside.path());
+}
+
+#[test]
+fn symlinked_parent_with_relative_target_does_not_escape() {
+    let outside = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    // Relative link from <target>/escape to the outside dir, expressed via a shared ancestor.
+    let rel = pathdiff(outside.path(), target.path());
+    let tar = TarBuilder::new()
+        .symlink("escape", &rel)
+        .file("escape/pwned.txt", b"owned", 0o644)
+        .build();
+    let _ = extract(target.path(), tar);
+    assert!(!outside.path().join("pwned.txt").exists());
+}
+
+/// `outside` expressed relative to `base`, e.g. `../../tmp/xyz`.
+fn pathdiff(outside: &std::path::Path, base: &std::path::Path) -> String {
+    let ups = base.components().count();
+    let mut s = "../".repeat(ups);
+    s.push_str(outside.strip_prefix("/").unwrap().to_str().unwrap());
+    s
+}
+
+/// When a worker fails, every chunk still queued for it must be returned to the pool.
+/// Otherwise the reader thread deadlocks in `ChunkPool::checkout`.
+#[test]
+fn failed_worker_returns_queued_chunks() {
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"i am a file, not a directory").unwrap();
+
+    let pool = ChunkPool::new(16, 64 * 1024);
+    let ops = Arc::new(OpCounters::default());
+    let (workers, txs) = WorkerPool::spawn(1, 16, Arc::clone(&pool), false, ops);
+
+    let meta = || FileMetadata {
+        uid: 0,
+        gid: 0,
+        mode: 0o644,
+        mtime: 0,
+        atime: None,
+        xattrs: HashMap::new(),
+    };
+    // Every destination lives below a regular file, so the first creation fails.
+    for i in 0..8 {
+        let id = pool.checkout();
+        txs[0]
+            .send(ExtractTask::SmallFile {
+                dest_path: blocker.join(format!("child{i}")),
+                payload: TaskPayload::Single(ChunkHandle { chunk_id: id, len: 1 }),
+                metadata: meta(),
+            })
+            .ok();
+    }
+    drop(txs);
+
+    assert!(workers.drain().is_err());
+    assert_eq!(pool.active_checkouts(), 0, "chunks leaked after worker failure");
+}

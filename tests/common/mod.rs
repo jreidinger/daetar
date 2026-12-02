@@ -1,0 +1,76 @@
+//! Shared helpers for integration tests.
+#![allow(dead_code)]
+
+use std::io::Cursor;
+use std::path::Path;
+
+use daetar::cli::{Cli, FatSymlinkPolicy, IoProfileMode};
+use daetar::extractor::Extractor;
+use daetar::memory::MemoryBudget;
+use daetar::profiler::MountTable;
+use daetar::stats::ExtractionStats;
+
+/// Minimal in-memory tar archive builder.
+pub struct TarBuilder {
+    inner: tar::Builder<Vec<u8>>,
+}
+
+impl TarBuilder {
+    pub fn new() -> Self {
+        Self { inner: tar::Builder::new(Vec::new()) }
+    }
+
+    pub fn dir(mut self, path: &str, mode: u32) -> Self {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(mode);
+        h.set_cksum();
+        self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
+        self
+    }
+
+    pub fn file(mut self, path: &str, content: &[u8], mode: u32) -> Self {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(content.len() as u64);
+        h.set_mode(mode);
+        h.set_cksum();
+        self.inner.append_data(&mut h, path, Cursor::new(content.to_vec())).unwrap();
+        self
+    }
+
+    pub fn symlink(mut self, path: &str, target: &str) -> Self {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        h.set_mode(0o777);
+        h.set_link_name(target).unwrap();
+        h.set_cksum();
+        self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
+        self
+    }
+
+    pub fn build(self) -> Vec<u8> {
+        self.inner.into_inner().unwrap()
+    }
+}
+
+pub fn test_cli(target: &Path) -> Cli {
+    Cli {
+        target: target.to_path_buf(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "auto".to_string(),
+        workers: None,
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    }
+}
+
+/// Runs the extractor over `tar_bytes` into `target`.
+pub fn extract(target: &Path, tar_bytes: Vec<u8>) -> std::io::Result<ExtractionStats> {
+    let cli = test_cli(target);
+    let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+    let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
+    Extractor::new(&cli, &budget, &mounts, ExtractionStats::new()).extract(Cursor::new(tar_bytes))
+}

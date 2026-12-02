@@ -106,21 +106,24 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
-    /// Spawns a pool of `worker_count` threads reading from a bounded channel of `channel_depth`
+    /// Spawns a pool of `worker_count` threads, each reading from a dedicated bounded channel of `channel_depth`.
+    /// Returning per-worker senders allows directory-affinity routing to eliminate Linux kernel directory
+    /// semaphore (i_rwsem) contention across threads.
     pub fn spawn(
         worker_count: usize,
         channel_depth: usize,
         chunk_pool: Arc<ChunkPool>,
         enable_io_uring: bool,
         ops: Arc<crate::stats::OpCounters>,
-    ) -> (Self, Sender<ExtractTask>) {
-        let (sender, receiver) = bounded::<ExtractTask>(channel_depth);
+    ) -> (Self, Vec<Sender<ExtractTask>>) {
         let has_error = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(std::sync::Mutex::new(None));
         let mut handles = Vec::with_capacity(worker_count);
+        let mut senders = Vec::with_capacity(worker_count);
 
         for _ in 0..worker_count {
-            let rx = receiver.clone();
+            let (sender, rx) = bounded::<ExtractTask>(channel_depth);
+            senders.push(sender);
             let pool = Arc::clone(&chunk_pool);
             let err_flag = Arc::clone(&has_error);
             let err_store = Arc::clone(&last_error);
@@ -299,7 +302,7 @@ impl WorkerPool {
             last_error,
         };
 
-        (pool, sender)
+        (pool, senders)
     }
 
     pub fn take_error(&self) -> Option<std::io::Error> {
@@ -320,8 +323,7 @@ impl WorkerPool {
                 }
                 Err(_) => {
                     if first_err.is_none() {
-                        first_err = Some(std::io::Error::new(
-                            std::io::ErrorKind::Other,
+                        first_err = Some(std::io::Error::other(
                             "Worker thread panicked during extraction",
                         ));
                     }
@@ -334,10 +336,7 @@ impl WorkerPool {
         } else if let Some(e) = self.last_error.lock().unwrap().take() {
             Err(e)
         } else if self.has_error.load(Ordering::SeqCst) {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "Worker thread encountered an error",
-            ))
+            Err(std::io::Error::other("Worker thread encountered an error"))
         } else {
             Ok(())
         }
@@ -370,7 +369,7 @@ mod tests {
             len: 11,
         };
         let ops = Arc::new(crate::stats::OpCounters::default());
-        let (pool, tx) = WorkerPool::spawn(2, 16, Arc::clone(&chunk_pool), false, ops);
+        let (pool, txs) = WorkerPool::spawn(2, 16, Arc::clone(&chunk_pool), false, ops);
 
         let task = ExtractTask::SmallFile {
             dest_path: target_file.clone(),
@@ -385,8 +384,8 @@ mod tests {
             },
         };
 
-        tx.send(task).unwrap();
-        drop(tx);
+        txs[0].send(task).unwrap();
+        drop(txs);
         pool.drain().unwrap();
 
         assert!(target_file.is_file());

@@ -92,6 +92,7 @@ impl ChunkPool {
     ///
     /// # Safety
     /// Caller must guarantee exclusive access to `chunk_id` via checkout token
+    #[allow(clippy::mut_from_ref)]
     pub unsafe fn get_slice_mut(&self, chunk_id: u16) -> &mut [u8] {
         let start = chunk_id as usize * self.chunk_size;
         let end = start + self.chunk_size;

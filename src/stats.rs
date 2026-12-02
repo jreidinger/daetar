@@ -197,3 +197,9 @@ impl ExtractionStats {
         eprintln!("====================================\n");
     }
 }
+
+impl Default for ExtractionStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}

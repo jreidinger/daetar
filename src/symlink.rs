@@ -17,6 +17,7 @@ pub struct DeferredFatSymlink {
 
 /// Handles a symlink entry during archive parsing according to filesystem capability and policy.
 /// Returns Ok(true) if handled immediately, Ok(false) if deferred or skipped.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_symlink_entry(
     _target_root: &Path,
     link_path: &Path,

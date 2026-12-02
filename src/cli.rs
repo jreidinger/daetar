@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
 /// Policy for handling symlinks on filesystems that do not support them (e.g. FAT32)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum FatSymlinkPolicy {
     /// Defer resolution and copy regular file content onto FAT destination
     Copy,
@@ -11,30 +11,20 @@ pub enum FatSymlinkPolicy {
     /// Print a warning and skip symlinks on FAT filesystems
     Warn,
     /// Abort extraction with an error upon encountering a symlink on FAT
+    #[default]
     Error,
 }
 
-impl Default for FatSymlinkPolicy {
-    fn default() -> Self {
-        Self::Error
-    }
-}
-
 /// Override hardware-detected I/O profile
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum IoProfileMode {
     /// Automatically determine profile based on block device characteristics
+    #[default]
     Auto,
     /// Force multi-threaded parallel workers and io_uring
     Parallel,
     /// Force sequential writes with throttled concurrency
     Sequential,
-}
-
-impl Default for IoProfileMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 /// Daetar: Disk-Aware Extractor of tar

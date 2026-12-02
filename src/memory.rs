@@ -51,9 +51,7 @@ impl MemoryBudget {
 
         // Big buffer is scaled proportionally (e.g. ~1/16 of total budget), clamped to [512 KiB, 16 MiB]
         let raw_big_buf = budget / 16;
-        let big_buffer_size = raw_big_buf
-            .max(MIN_BIG_BUFFER_BYTES)
-            .min(MAX_BIG_BUFFER_BYTES);
+        let big_buffer_size = raw_big_buf.clamp(MIN_BIG_BUFFER_BYTES, MAX_BIG_BUFFER_BYTES);
 
         // Small-file chunk pool is ~2x Big Buffer
         let chunk_pool_bytes = big_buffer_size * 2;
