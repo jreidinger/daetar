@@ -137,10 +137,17 @@ impl WorkerPool {
                 };
 
                 let mut dir_cache: Option<ParentDirCache> = None;
+                let mut failure: Option<std::io::Error> = None;
 
                 while let Ok(task) = rx.recv() {
                     if err_flag.load(Ordering::Relaxed) {
-                        break;
+                        // The pool has failed. Keep draining the queue so the reader never blocks
+                        // on a full channel, but return the chunks of every discarded task:
+                        // leaking them would deadlock the reader in `ChunkPool::checkout`.
+                        if let ExtractTask::SmallFile { payload, .. } = &task {
+                            pool.return_chunks(payload.handles());
+                        }
+                        continue;
                     }
 
                     match task {
@@ -221,7 +228,8 @@ impl WorkerPool {
                                             err_flag.store(true, Ordering::SeqCst);
                                             *err_store.lock().unwrap() =
                                                 Some(std::io::Error::new(err.kind(), err.to_string()));
-                                            return Err(err);
+                                            failure.get_or_insert(err);
+                                continue;
                                         }
                                     }
                                 }
@@ -255,7 +263,8 @@ impl WorkerPool {
                                 err_flag.store(true, Ordering::SeqCst);
                                 *err_store.lock().unwrap() =
                                     Some(std::io::Error::new(err.kind(), err.to_string()));
-                                return Err(err);
+                                failure.get_or_insert(err);
+                                continue;
                             }
 
                             if let Err(e) = apply_file_metadata(&file, &metadata, Some(&op_counters)) {
@@ -268,7 +277,8 @@ impl WorkerPool {
                                 err_flag.store(true, Ordering::SeqCst);
                                 *err_store.lock().unwrap() =
                                     Some(std::io::Error::new(err.kind(), err.to_string()));
-                                return Err(err);
+                                failure.get_or_insert(err);
+                                continue;
                             }
 
                             drop(file);
@@ -284,13 +294,14 @@ impl WorkerPool {
                                 err_flag.store(true, Ordering::SeqCst);
                                 *err_store.lock().unwrap() =
                                     Some(std::io::Error::new(err.kind(), err.to_string()));
-                                return Err(err);
+                                failure.get_or_insert(err);
+                                continue;
                             }
                             drop(file);
                         }
                     }
                 }
-                Ok(())
+                failure.map_or(Ok(()), Err)
             });
 
             handles.push(handle);
@@ -303,6 +314,11 @@ impl WorkerPool {
         };
 
         (pool, senders)
+    }
+
+    /// Returns true once any worker in this pool has failed.
+    pub fn has_failed(&self) -> bool {
+        self.has_error.load(Ordering::SeqCst)
     }
 
     pub fn take_error(&self) -> Option<std::io::Error> {

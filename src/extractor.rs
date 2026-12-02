@@ -103,6 +103,17 @@ impl<'a> Extractor<'a> {
         let mut last_parent_dir: Option<std::path::PathBuf> = None;
 
         for entry_res in entries {
+            // Abort promptly once a worker has failed instead of reading the rest of the stream.
+            if parallel_pool.has_failed() || rotary_pool.as_ref().is_some_and(|p| p.has_failed()) {
+                drop(parallel_txs);
+                drop(rotary_txs);
+                parallel_pool.drain()?;
+                if let Some(pool) = rotary_pool {
+                    pool.drain()?;
+                }
+                return Err(std::io::Error::other("worker thread failed"));
+            }
+
             let mut entry = entry_res?;
             let entry_type = entry.header().entry_type();
             let uid = entry.header().uid().unwrap_or(0);
