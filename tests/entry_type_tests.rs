@@ -103,3 +103,37 @@ fn gnu_dumpdir_is_a_directory() {
     // The listing must not leak out as a file or entry.
     assert!(!target.path().join("var/file2").exists());
 }
+
+#[test]
+fn symlink_keeps_its_own_mtime_and_leaves_target_alone() {
+    use std::os::unix::fs::MetadataExt;
+    let target = tempdir().unwrap();
+    let tar = TarBuilder::new()
+        .mtime(1_000_000_000)
+        .file("data.txt", b"payload", 0o644)
+        .mtime(1_700_000_000)
+        .symlink("link", "data.txt")
+        .build();
+
+    extract(target.path(), tar).unwrap();
+
+    assert_eq!(std::fs::symlink_metadata(target.path().join("link")).unwrap().mtime(), 1_700_000_000);
+    assert_eq!(std::fs::metadata(target.path().join("data.txt")).unwrap().mtime(), 1_000_000_000);
+}
+
+#[test]
+fn fifo_gets_mode_and_mtime() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let target = tempdir().unwrap();
+    let tar = TarBuilder::new()
+        .mtime(1_700_000_000)
+        .special("pipe", EntryType::Fifo, 0o666, 0, 0)
+        .build();
+
+    extract(target.path(), tar).unwrap();
+
+    // 0o666 survives regardless of the process umask because the mode is applied explicitly.
+    let st = std::fs::symlink_metadata(target.path().join("pipe")).unwrap();
+    assert_eq!(st.permissions().mode() & 0o7777, 0o666);
+    assert_eq!(st.mtime(), 1_700_000_000);
+}

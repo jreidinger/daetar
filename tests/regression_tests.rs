@@ -78,6 +78,7 @@ fn failed_worker_returns_queued_chunks() {
         mtime: 0,
         atime: None,
         xattrs: HashMap::new(),
+        policy: Default::default(),
     };
     // Every destination lives below a regular file, so the first creation fails.
     for i in 0..8 {

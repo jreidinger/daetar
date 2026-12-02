@@ -212,6 +212,13 @@ impl RootDir {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))
     }
 
+    /// Opens the existing parent directory of `abs` and returns it with the entry's file name,
+    /// for `*at` operations on the entry itself (e.g. changing a symlink's own metadata).
+    pub fn parent_and_name<'a>(&self, abs: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
+        let name = self.entry_name(abs)?;
+        Ok((self.open_parent(abs)?, name))
+    }
+
     /// Creates the directory `abs`, replacing a non-directory entry. Existing directories are kept.
     pub fn create_dir(&self, abs: &Path) -> io::Result<()> {
         if self.rel(abs)?.as_os_str().is_empty() {

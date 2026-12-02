@@ -61,6 +61,8 @@ Reference behavior is **GNU `tar -x`**. Where GNU tar and the Rust `tar` crate d
 
 An existing file, symlink or directory at an entry's path is replaced (directories recursively, never following symlinks).
 
+**Permission errors** (`EPERM` from `chown`/`chmod`/`utimens`/xattrs) depend on the mount an entry lands on: they are ignored when running unprivileged or on mounts that cannot store POSIX ownership (FAT, exFAT, iso9660, udf, network filesystems), and are **fatal when running as root on a filesystem that supports ownership**, where they signal a real problem. `ENOTSUP` (attribute not storable) is always ignored.
+
 ---
 
 ## Usage Examples

@@ -16,6 +16,9 @@ pub struct MountEntry {
     pub fstype: String,
     pub major_minor: (u32, u32),
     pub supports_symlinks: bool,
+    /// False where POSIX ownership/permission changes are refused or meaningless (FAT, network
+    /// filesystems); permission errors on such mounts are not extraction failures.
+    pub supports_ownership: bool,
     pub supports_fallocate: bool,
     pub io_profile: MountIoProfile,
 }
@@ -41,6 +44,7 @@ impl MountEntry {
             fstype: "detected".to_string(),
             major_minor,
             supports_symlinks: true,
+            supports_ownership: true,
             supports_fallocate: profile != MountIoProfile::Sequential,
             io_profile: profile,
         }
@@ -171,6 +175,7 @@ impl MountTable {
 
         let major_minor = Self::parse_major_minor(major_minor_str).unwrap_or((0, 0));
         let supports_symlinks = Self::check_symlink_support(&fstype);
+        let supports_ownership = Self::check_ownership_support(&fstype);
 
         let io_profile = match cli_profile {
             IoProfileMode::Parallel => MountIoProfile::Parallel,
@@ -200,6 +205,7 @@ impl MountTable {
             fstype,
             major_minor,
             supports_symlinks,
+            supports_ownership,
             supports_fallocate,
             io_profile,
         })
@@ -217,6 +223,13 @@ impl MountTable {
             fstype,
             "vfat" | "msdos" | "fat" | "exfat" | "iso9660" | "udf"
         )
+    }
+
+    /// Whether `chown`/`chmod` are honored. FAT-like filesystems have no owners (`chown` fails with
+    /// `EPERM` even for root unless it matches the mount options); network filesystems may squash
+    /// root or map ids on the server.
+    pub fn check_ownership_support(fstype: &str) -> bool {
+        Self::check_symlink_support(fstype) && !Self::is_network_fs(fstype)
     }
 
     pub fn check_fallocate_support(fstype: &str) -> bool {
@@ -324,6 +337,7 @@ mod tests {
         assert_eq!(boot_route.mount_point, PathBuf::from("/mnt/target/boot"));
         assert_eq!(boot_route.fstype, "vfat");
         assert!(!boot_route.supports_symlinks);
+        assert!(!boot_route.supports_ownership);
         assert!(!boot_route.supports_fallocate);
 
         // Longest-prefix match for /usr file
@@ -332,9 +346,20 @@ mod tests {
         assert_eq!(root_route.mount_point, PathBuf::from("/mnt/target"));
         assert_eq!(root_route.fstype, "btrfs");
         assert!(root_route.supports_symlinks);
+        assert!(root_route.supports_ownership);
         assert!(!root_route.supports_fallocate); // Btrfs fallocate is disabled to avoid extent tree seek storms
         assert!(MountTable::check_fallocate_support("xfs"));
         assert!(MountTable::check_fallocate_support("ext4"));
+    }
+
+    #[test]
+    fn test_ownership_support_by_filesystem() {
+        for fs in ["ext4", "xfs", "btrfs", "tmpfs", "f2fs"] {
+            assert!(MountTable::check_ownership_support(fs), "{fs}");
+        }
+        for fs in ["vfat", "msdos", "exfat", "iso9660", "udf", "nfs", "nfs4", "cifs"] {
+            assert!(!MountTable::check_ownership_support(fs), "{fs}");
+        }
     }
 
     #[test]

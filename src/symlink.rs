@@ -115,8 +115,10 @@ pub fn resolve_deferred_fat_symlinks(
             mtime: item.mtime,
             atime: None,
             xattrs: std::collections::HashMap::new(),
+            // FAT cannot store ownership; other failures are real errors.
+            policy: crate::metadata::PermissionPolicy::Tolerant,
         };
-        let _ = apply_file_metadata(&dest, &meta, None);
+        apply_file_metadata(&dest, &meta, None)?;
 
         resolved_count += 1;
     }

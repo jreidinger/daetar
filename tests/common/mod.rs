@@ -13,11 +13,18 @@ use daetar::stats::ExtractionStats;
 /// Minimal in-memory tar archive builder.
 pub struct TarBuilder {
     inner: tar::Builder<Vec<u8>>,
+    mtime: u64,
 }
 
 impl TarBuilder {
     pub fn new() -> Self {
-        Self { inner: tar::Builder::new(Vec::new()) }
+        Self { inner: tar::Builder::new(Vec::new()), mtime: 0 }
+    }
+
+    /// Modification time given to every entry added from now on.
+    pub fn mtime(mut self, mtime: u64) -> Self {
+        self.mtime = mtime;
+        self
     }
 
     pub fn dir(mut self, path: &str, mode: u32) -> Self {
@@ -25,6 +32,7 @@ impl TarBuilder {
         h.set_entry_type(tar::EntryType::Directory);
         h.set_size(0);
         h.set_mode(mode);
+        h.set_mtime(self.mtime);
         h.set_cksum();
         self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
         self
@@ -35,6 +43,7 @@ impl TarBuilder {
         h.set_entry_type(tar::EntryType::Regular);
         h.set_size(content.len() as u64);
         h.set_mode(mode);
+        h.set_mtime(self.mtime);
         h.set_cksum();
         self.inner.append_data(&mut h, path, Cursor::new(content.to_vec())).unwrap();
         self
@@ -46,6 +55,7 @@ impl TarBuilder {
         h.set_size(0);
         h.set_mode(0o777);
         h.set_link_name(target).unwrap();
+        h.set_mtime(self.mtime);
         h.set_cksum();
         self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
         self
@@ -57,6 +67,7 @@ impl TarBuilder {
         h.set_entry_type(kind);
         h.set_size(content.len() as u64);
         h.set_mode(mode);
+        h.set_mtime(self.mtime);
         h.set_cksum();
         self.inner.append_data(&mut h, path, Cursor::new(content.to_vec())).unwrap();
         self
@@ -70,6 +81,7 @@ impl TarBuilder {
         h.set_mode(mode);
         h.set_device_major(major).unwrap();
         h.set_device_minor(minor).unwrap();
+        h.set_mtime(self.mtime);
         h.set_cksum();
         self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
         self

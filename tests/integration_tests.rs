@@ -185,6 +185,7 @@ fn test_fat_symlink_copy_policy_integration() {
         fstype: "vfat".to_string(),
         major_minor: (0, 0),
         supports_symlinks: false,
+        supports_ownership: false,
         supports_fallocate: false,
         io_profile: daetar::profiler::MountIoProfile::Parallel,
     });

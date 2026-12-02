@@ -10,7 +10,8 @@ use crate::cli::Cli;
 use crate::fast_path::FastPathStreamer;
 use crate::memory::MemoryBudget;
 use crate::metadata::{
-    apply_deferred_directory_metadata, parse_pax_xattrs, DirMetadata, FileMetadata,
+    apply_deferred_directory_metadata, apply_nofollow_metadata, parse_pax_xattrs, DirMetadata,
+    FileMetadata, NodeMetadata, PermissionPolicy,
 };
 use crate::profiler::{MountIoProfile, MountTable};
 use crate::rootfs::{NodeKind, RootDir};
@@ -174,6 +175,7 @@ impl<'a> Extractor<'a> {
 
             // Longest-Prefix Mount Route Lookup
             let target_mount = self.mount_table.route(&dest_path);
+            let policy = PermissionPolicy::for_mount(target_mount.supports_ownership);
 
             // 'D' is a GNU incremental-dump directory; like GNU tar we create the directory and
             // ignore its dump listing (the tar iterator skips the body).
@@ -190,6 +192,7 @@ impl<'a> Extractor<'a> {
                     mtime,
                     atime: None,
                     xattrs,
+                    policy,
                 });
             } else if entry_type.is_symlink() {
                 if let Some(target) = entry.link_name()? {
@@ -200,7 +203,7 @@ impl<'a> Extractor<'a> {
                             last_parent_dir = Some(parent.to_path_buf());
                         }
                     }
-                    handle_symlink_entry(
+                    let created = handle_symlink_entry(
                         &root,
                         &dest_path,
                         &target,
@@ -212,6 +215,10 @@ impl<'a> Extractor<'a> {
                         mode,
                         mtime,
                     )?;
+                    if created {
+                        let meta = NodeMetadata { uid, gid, mode: None, mtime, policy };
+                        apply_nofollow_metadata(&root, &dest_path, &meta)?;
+                    }
                 }
             } else if entry_type.is_hard_link() {
                 if let Some(target) = entry.link_name()? {
@@ -226,9 +233,15 @@ impl<'a> Extractor<'a> {
                 let major = entry.header().device_major()?.unwrap_or(0);
                 let minor = entry.header().device_minor()?.unwrap_or(0);
                 // Like GNU tar, report and carry on: unprivileged runs cannot create devices.
-                if let Err(e) = root.mknod(&dest_path, kind, mode, major, minor) {
-                    self.stats.special_nodes_failed += 1;
-                    eprintln!("daetar: warning: cannot create {} '{}': {}", kind, dest_path.display(), e);
+                match root.mknod(&dest_path, kind, mode, major, minor) {
+                    Ok(()) => {
+                        let meta = NodeMetadata { uid, gid, mode: Some(mode), mtime, policy };
+                        apply_nofollow_metadata(&root, &dest_path, &meta)?;
+                    }
+                    Err(e) => {
+                        self.stats.special_nodes_failed += 1;
+                        eprintln!("daetar: warning: cannot create {} '{}': {}", kind, dest_path.display(), e);
+                    }
                 }
             } else {
                 // Regular files, plus everything else: POSIX, GNU tar and the tar crate all treat an
@@ -271,6 +284,7 @@ impl<'a> Extractor<'a> {
                     mtime,
                     atime: None,
                     xattrs,
+                    policy,
                 };
 
                 if size >= self.budget.big_buffer_size as u64 {

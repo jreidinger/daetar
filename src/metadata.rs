@@ -3,7 +3,7 @@ use crate::stats::OpCounters;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static IS_ROOT: AtomicBool = AtomicBool::new(false);
@@ -18,6 +18,37 @@ pub fn is_root() -> bool {
     IS_ROOT.load(Ordering::Relaxed)
 }
 
+/// How to treat `EPERM` when applying metadata.
+///
+/// `Strict`: running as root on a filesystem that supports ownership, where `EPERM` means a real
+/// problem and must fail the extraction. `Tolerant`: an unprivileged run (cannot change owners
+/// by design) or a mount without POSIX ownership (FAT, network), where it is expected.
+/// `ENOTSUP` (the filesystem cannot store that attribute) is tolerated in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionPolicy {
+    Strict,
+    #[default]
+    Tolerant,
+}
+
+impl PermissionPolicy {
+    /// Policy for a mount, given whether it supports ownership (see `MountEntry`).
+    pub fn for_mount(supports_ownership: bool) -> Self {
+        if is_root() && supports_ownership {
+            PermissionPolicy::Strict
+        } else {
+            PermissionPolicy::Tolerant
+        }
+    }
+
+    /// True if an error with this `errno` should be ignored.
+    fn tolerates(self, errno: i32) -> bool {
+        errno == libc::ENOTSUP
+            || errno == libc::EOPNOTSUPP
+            || (errno == libc::EPERM && self == PermissionPolicy::Tolerant)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
     pub uid: u64,
@@ -26,6 +57,7 @@ pub struct FileMetadata {
     pub mtime: i64,
     pub atime: Option<i64>,
     pub xattrs: HashMap<String, Vec<u8>>,
+    pub policy: PermissionPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +69,7 @@ pub struct DirMetadata {
     pub mtime: i64,
     pub atime: Option<i64>,
     pub xattrs: HashMap<String, Vec<u8>>,
+    pub policy: PermissionPolicy,
 }
 
 /// Converts seconds since the epoch (possibly negative) to a `SystemTime`.
@@ -76,7 +109,7 @@ pub fn apply_file_metadata(
         let gid = nix::unistd::Gid::from_raw(meta.gid as u32);
         if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
             // If not running as root, ignore EPERM for chown
-            if e != nix::errno::Errno::EPERM {
+            if !meta.policy.tolerates(e as i32) {
                 return Err(std::io::Error::from_raw_os_error(e as i32));
             }
         }
@@ -98,7 +131,7 @@ pub fn apply_file_metadata(
         }
         let mode = nix::sys::stat::Mode::from_bits_truncate(mode_bits);
         if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
-            if e != nix::errno::Errno::EPERM {
+            if !meta.policy.tolerates(e as i32) {
                 return Err(std::io::Error::from_raw_os_error(e as i32));
             }
         }
@@ -115,7 +148,7 @@ pub fn apply_file_metadata(
         for (key, val) in &meta.xattrs {
             if let Err(e) = set_fd_xattr(raw_fd, key, val) {
                 let raw_err = e.raw_os_error().unwrap_or(0);
-                if raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP && raw_err != libc::EPERM {
+                if !meta.policy.tolerates(raw_err) {
                     return Err(e);
                 }
             }
@@ -134,12 +167,53 @@ pub fn apply_file_metadata(
         .set_modified(mtime_system);
     if let Err(e) = file.set_times(times) {
         let raw_err = e.raw_os_error().unwrap_or(0);
-        if raw_err != libc::EPERM && raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP {
+        if !meta.policy.tolerates(raw_err) {
             return Err(e);
         }
     }
 
     Ok(())
+}
+
+/// Metadata of an entry that is not opened as a file: symlinks, FIFOs and device nodes.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeMetadata {
+    pub uid: u64,
+    pub gid: u64,
+    /// `None` for symlinks, whose permission bits are meaningless on Linux.
+    pub mode: Option<u32>,
+    pub mtime: i64,
+    pub policy: PermissionPolicy,
+}
+
+/// Applies ownership, mode and timestamps to the entry `path` itself, never following a symlink
+/// (so a symlink's target is untouched). Order matches files: chown, chmod, utimens.
+pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata) -> std::io::Result<()> {
+    use rustix::fs::{chmodat, chownat, utimensat, AtFlags, Mode, Timestamps};
+    use rustix::fs::{Gid, Uid};
+
+    let invalid = |what| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} out of range"));
+    let (dir, name) = root.parent_and_name(path)?;
+    let tolerate = |res: Result<(), rustix::io::Errno>| match res {
+        Err(e) if !meta.policy.tolerates(e.raw_os_error()) => Err(std::io::Error::from(e)),
+        _ => Ok(()),
+    };
+
+    // A newly created entry is already owned by the running user; only root can change that.
+    if is_root() && (meta.uid != 0 || meta.gid != 0) {
+        let uid = Uid::from_raw(u32::try_from(meta.uid).map_err(|_| invalid("uid"))?);
+        let gid = Gid::from_raw(u32::try_from(meta.gid).map_err(|_| invalid("gid"))?);
+        tolerate(chownat(&dir, name, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW))?;
+    }
+
+    // Only used for nodes we just created, never for symlinks.
+    if let Some(mode) = meta.mode {
+        tolerate(chmodat(&dir, name, Mode::from_bits_truncate((mode & 0o7777) as _), AtFlags::empty()))?;
+    }
+
+    let ts = rustix::fs::Timespec { tv_sec: meta.mtime, tv_nsec: 0 };
+    let times = Timestamps { last_access: ts, last_modification: ts };
+    tolerate(utimensat(&dir, name, &times, AtFlags::SYMLINK_NOFOLLOW))
 }
 
 /// Sets an extended attribute on an open file descriptor via libc
@@ -208,7 +282,7 @@ pub fn apply_deferred_directory_metadata(
             let uid = nix::unistd::Uid::from_raw(dir.uid as u32);
             let gid = nix::unistd::Gid::from_raw(dir.gid as u32);
             if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
-                if e != nix::errno::Errno::EPERM {
+                if !dir.policy.tolerates(e as i32) {
                     return Err(std::io::Error::from_raw_os_error(e as i32));
                 }
             }
@@ -217,7 +291,7 @@ pub fn apply_deferred_directory_metadata(
         // 2. chmod
         let mode = nix::sys::stat::Mode::from_bits_truncate(dir.mode & 0o7777);
         if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
-            if e != nix::errno::Errno::EPERM {
+            if !dir.policy.tolerates(e as i32) {
                 return Err(std::io::Error::from_raw_os_error(e as i32));
             }
         }
@@ -226,7 +300,7 @@ pub fn apply_deferred_directory_metadata(
         for (key, val) in &dir.xattrs {
             if let Err(e) = set_fd_xattr(raw_fd, key, val) {
                 let raw_err = e.raw_os_error().unwrap_or(0);
-                if raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP && raw_err != libc::EPERM {
+                if !dir.policy.tolerates(raw_err) {
                     return Err(e);
                 }
             }
@@ -238,7 +312,7 @@ pub fn apply_deferred_directory_metadata(
             .set_modified(system_time(dir.mtime));
         if let Err(e) = file.set_times(times) {
             let raw_err = e.raw_os_error().unwrap_or(0);
-            if raw_err != libc::EPERM && raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP {
+            if !dir.policy.tolerates(raw_err) {
                 return Err(e);
             }
         }
@@ -291,6 +365,7 @@ mod tests {
             mtime: 1700000000,
             atime: Some(1700000000),
             xattrs: HashMap::new(),
+            policy: PermissionPolicy::Tolerant,
         };
 
         apply_file_metadata(&file, &meta, None).unwrap();
@@ -317,6 +392,7 @@ mod tests {
                 mtime: 1700000000,
                 atime: None,
                 xattrs: HashMap::new(),
+                policy: PermissionPolicy::Tolerant,
             },
             DirMetadata {
                 path: child.clone(),
@@ -326,6 +402,7 @@ mod tests {
                 mtime: 1700000010,
                 atime: None,
                 xattrs: HashMap::new(),
+                policy: PermissionPolicy::Tolerant,
             },
         ];
 
@@ -337,5 +414,75 @@ mod tests {
 
         assert_eq!(parent_stat.permissions().mode() & 0o777, 0o750);
         assert_eq!(child_stat.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn nofollow_metadata_changes_the_link_not_its_target() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let root = RootDir::open(dir.path()).unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"x").unwrap();
+        std::fs::File::open(&target)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(system_time(1_000_000_000)))
+            .unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+
+        let meta = NodeMetadata { uid: 0, gid: 0, mode: None, mtime: 1_700_000_000, policy: PermissionPolicy::Tolerant };
+        apply_nofollow_metadata(&root, &dir.path().join("link"), &meta).unwrap();
+
+        let link_mtime = std::fs::symlink_metadata(dir.path().join("link")).unwrap().mtime();
+        assert_eq!(link_mtime, 1_700_000_000);
+        assert_eq!(std::fs::metadata(&target).unwrap().mtime(), 1_000_000_000, "target was modified");
+    }
+
+    #[test]
+    fn nofollow_metadata_sets_mode_on_nodes() {
+        let dir = tempdir().unwrap();
+        let root = RootDir::open(dir.path()).unwrap();
+        root.mknod(&dir.path().join("pipe"), crate::rootfs::NodeKind::Fifo, 0o600, 0, 0).unwrap();
+
+        let meta = NodeMetadata { uid: 0, gid: 0, mode: Some(0o660), mtime: 1_700_000_000, policy: PermissionPolicy::Tolerant };
+        apply_nofollow_metadata(&root, &dir.path().join("pipe"), &meta).unwrap();
+
+        let st = std::fs::symlink_metadata(dir.path().join("pipe")).unwrap();
+        assert_eq!(st.permissions().mode() & 0o7777, 0o660);
+        assert_eq!(std::os::unix::fs::MetadataExt::mtime(&st), 1_700_000_000);
+    }
+
+    /// A non-root process cannot chown to another user: tolerated by default, fatal when strict.
+    #[test]
+    fn strict_policy_turns_eperm_into_an_error() {
+        if nix::unistd::geteuid().is_root() {
+            return; // root can chown anywhere, so there is no EPERM to observe
+        }
+        let dir = tempdir().unwrap();
+        let file = File::create(dir.path().join("f")).unwrap();
+        let mut meta = FileMetadata {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            mtime: 0,
+            atime: None,
+            xattrs: HashMap::new(),
+            policy: PermissionPolicy::Tolerant,
+        };
+        // The process-wide root flag is unset here, so the chown to 0:0 is attempted and the
+        // kernel refuses it (EPERM) for this unprivileged user.
+        apply_file_metadata(&file, &meta, None).expect("tolerant policy ignores EPERM");
+        meta.policy = PermissionPolicy::Strict;
+        let err = apply_file_metadata(&file, &meta, None).expect_err("strict policy reports EPERM");
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[test]
+    fn policy_for_mount_is_tolerant_without_ownership_support() {
+        assert_eq!(PermissionPolicy::for_mount(false), PermissionPolicy::Tolerant);
+        // ENOTSUP is never fatal; EPERM only under Strict.
+        assert!(PermissionPolicy::Strict.tolerates(libc::ENOTSUP));
+        assert!(!PermissionPolicy::Strict.tolerates(libc::EPERM));
+        assert!(PermissionPolicy::Tolerant.tolerates(libc::EPERM));
+        assert!(!PermissionPolicy::Tolerant.tolerates(libc::EIO));
     }
 }

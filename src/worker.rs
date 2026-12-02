@@ -420,6 +420,7 @@ mod tests {
                 mtime: 1700000000,
                 atime: None,
                 xattrs: HashMap::new(),
+                policy: Default::default(),
             },
         };
 
