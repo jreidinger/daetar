@@ -5,6 +5,7 @@ pub mod fast_path;
 pub mod memory;
 pub mod metadata;
 pub mod profiler;
+pub mod rootfs;
 pub mod security;
 pub mod stats;
 pub mod symlink;

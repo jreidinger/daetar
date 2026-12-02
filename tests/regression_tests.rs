@@ -67,8 +67,9 @@ fn failed_worker_returns_queued_chunks() {
     std::fs::write(&blocker, b"i am a file, not a directory").unwrap();
 
     let pool = ChunkPool::new(16, 64 * 1024);
+    let root = Arc::new(daetar::rootfs::RootDir::open(dir.path()).unwrap());
     let ops = Arc::new(OpCounters::default());
-    let (workers, txs) = WorkerPool::spawn(1, 16, Arc::clone(&pool), false, ops);
+    let (workers, txs) = WorkerPool::spawn(1, 16, Arc::clone(&pool), root, false, ops);
 
     let meta = || FileMetadata {
         uid: 0,

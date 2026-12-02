@@ -192,6 +192,7 @@ dependencies = [
  "io-uring",
  "libc",
  "nix",
+ "rustix 1.1.6",
  "smallvec",
  "tar",
  "tempfile",

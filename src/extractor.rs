@@ -13,6 +13,7 @@ use crate::metadata::{
     apply_deferred_directory_metadata, parse_pax_xattrs, DirMetadata, FileMetadata,
 };
 use crate::profiler::{MountIoProfile, MountTable};
+use crate::rootfs::RootDir;
 use crate::security::sanitize_archive_path;
 use crate::stats::ExtractionStats;
 use crate::symlink::{handle_symlink_entry, resolve_deferred_fat_symlinks, DeferredFatSymlink};
@@ -59,6 +60,9 @@ impl<'a> Extractor<'a> {
     pub fn extract<R: Read>(mut self, reader: R) -> std::io::Result<ExtractionStats> {
         let stream_start = Instant::now();
 
+        // 0. Open the jailed extraction root: every filesystem access below resolves inside it
+        let root = std::sync::Arc::new(RootDir::open(&self.cli.target)?);
+
         // 1. Initialize Slab Buffer Pool
         let chunk_pool = ChunkPool::new(self.budget.chunk_count, self.budget.chunk_size);
 
@@ -78,6 +82,7 @@ impl<'a> Extractor<'a> {
             parallel_workers,
             self.budget.parallel_channel_depth,
             std::sync::Arc::clone(&chunk_pool),
+            std::sync::Arc::clone(&root),
             true, // enable io_uring with automatic fallback
             std::sync::Arc::clone(&self.stats.ops),
         );
@@ -87,6 +92,7 @@ impl<'a> Extractor<'a> {
                 rotary_workers,
                 self.budget.rotary_channel_depth,
                 std::sync::Arc::clone(&chunk_pool),
+                std::sync::Arc::clone(&root),
                 false, // rotary uses standard sequential POSIX writes
                 std::sync::Arc::clone(&self.stats.ops),
             );
@@ -96,7 +102,7 @@ impl<'a> Extractor<'a> {
         };
 
         // 4. Initialize Fast-Path Streamer for large files
-        let mut fast_path = FastPathStreamer::new(self.budget.big_buffer_size);
+        let mut fast_path = FastPathStreamer::new(std::sync::Arc::clone(&root), self.budget.big_buffer_size);
 
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries()?;
@@ -134,16 +140,7 @@ impl<'a> Extractor<'a> {
 
             if entry_type.is_dir() {
                 // Directories: Eagerly create with permissive mode, defer metadata
-                if let Err(e) = std::fs::create_dir(&dest_path) {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        if !dest_path.is_dir() {
-                            let _ = std::fs::remove_file(&dest_path);
-                            std::fs::create_dir(&dest_path)?;
-                        }
-                    } else {
-                        std::fs::create_dir_all(&dest_path)?;
-                    }
-                }
+                root.create_dir(&dest_path)?;
                 self.stats.dirs_count += 1;
 
                 self.deferred_dirs.push(DirMetadata {
@@ -160,12 +157,12 @@ impl<'a> Extractor<'a> {
                     self.stats.symlinks_count += 1;
                     if let Some(parent) = dest_path.parent() {
                         if last_parent_dir.as_deref() != Some(parent) {
-                            std::fs::create_dir_all(parent)?;
+                            root.ensure_dir_all(parent)?;
                             last_parent_dir = Some(parent.to_path_buf());
                         }
                     }
                     handle_symlink_entry(
-                        &self.cli.target,
+                        &root,
                         &dest_path,
                         &target,
                         target_mount.supports_symlinks,
@@ -188,7 +185,7 @@ impl<'a> Extractor<'a> {
             } else if entry_type.is_file() {
                 if let Some(parent) = dest_path.parent() {
                     if last_parent_dir.as_deref() != Some(parent) {
-                        std::fs::create_dir_all(parent)?;
+                        root.ensure_dir_all(parent)?;
                         last_parent_dir = Some(parent.to_path_buf());
                     }
                 }
@@ -326,35 +323,19 @@ impl<'a> Extractor<'a> {
 
         // Phase 2.5 Finalization: Resolve deferred hard links (now that all regular files are committed to disk)
         for (link_path, target_path) in self.deferred_hard_links {
-            if let Err(e) = std::fs::hard_link(&target_path, &link_path) {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    if link_path.is_dir() {
-                        let _ = std::fs::remove_dir_all(&link_path);
-                    } else {
-                        let _ = std::fs::remove_file(&link_path);
-                    }
-                    std::fs::hard_link(&target_path, &link_path)?;
-                } else if e.kind() == std::io::ErrorKind::NotFound {
-                    if let Some(parent) = link_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    std::fs::hard_link(&target_path, &link_path)?;
-                } else {
-                    return Err(e);
-                }
-            }
+            root.hard_link(&target_path, &link_path)?;
             self.stats.ops.hard_links_created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         // Phase 3 Finalization: Resolve deferred FAT symlinks
         let symlink_start = Instant::now();
-        let fat_copies = resolve_deferred_fat_symlinks(&self.cli.target, self.deferred_symlinks)?;
+        let fat_copies = resolve_deferred_fat_symlinks(&root, self.deferred_symlinks)?;
         self.stats.fat_symlink_copies_count = fat_copies;
         self.stats.symlink_duration = symlink_start.elapsed();
 
         // Phase 4 Finalization: Apply deferred directory metadata in reverse depth order
         let dir_meta_start = Instant::now();
-        apply_deferred_directory_metadata(self.deferred_dirs)?;
+        apply_deferred_directory_metadata(&root, self.deferred_dirs)?;
         self.stats.dir_meta_duration = dir_meta_start.elapsed();
 
         Ok(self.stats)

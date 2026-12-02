@@ -1,38 +1,53 @@
 use crossbeam_channel::{bounded, Sender};
 use std::fs::File;
 use std::io::{IoSlice, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, FromRawFd};
-use std::path::PathBuf;
+use std::os::fd::OwnedFd;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use crate::buffer_pool::ChunkPool;
 use crate::metadata::apply_file_metadata;
+use crate::rootfs::RootDir;
 use crate::task::{ExtractTask, TaskPayload};
 
+/// Last resolved parent directory. Archives cluster files by directory (e.g. `usr/lib64/python3/*`),
+/// so keeping its fd turns every file creation into a single-component `openat`.
 struct ParentDirCache {
     path: PathBuf,
-    file: File,
+    dir: OwnedFd,
 }
 
-fn with_filename_cstr<F, R>(filename: &std::ffi::OsStr, f: F) -> std::io::Result<R>
-where
-    F: FnOnce(&std::ffi::CStr) -> std::io::Result<R>,
-{
-    let bytes = filename.as_bytes();
-    if bytes.len() < 255 {
-        let mut buf = [0u8; 256];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        buf[bytes.len()] = 0;
-        let cstr = unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=bytes.len()]) };
-        f(cstr)
-    } else {
-        let cstr = std::ffi::CString::new(bytes)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        f(&cstr)
+/// Creates `dest` inside the jailed root, reusing the cached parent directory when possible.
+/// Returns the file and whether an existing entry had to be replaced.
+fn create_file_cached(
+    root: &RootDir,
+    cache: &mut Option<ParentDirCache>,
+    dest: &Path,
+    mode: u32,
+) -> std::io::Result<(File, bool)> {
+    let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    let parent = dest.parent().ok_or_else(|| invalid("path has no parent"))?;
+    let name = dest.file_name().ok_or_else(|| invalid("path has no file name"))?;
+
+    if cache.as_ref().map(|c| c.path.as_path()) != Some(parent) {
+        *cache = Some(ParentDirCache {
+            path: parent.to_path_buf(),
+            dir: root.ensure_parent(dest)?,
+        });
+    }
+    let cached = cache.as_ref().expect("cache was just filled");
+    match root.create_file(&cached.dir, name, mode) {
+        // The cached directory was removed or replaced by a later archive entry: resolve afresh.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let dir = root.ensure_parent(dest)?;
+            let created = root.create_file(&dir, name, mode);
+            *cache = Some(ParentDirCache { path: parent.to_path_buf(), dir });
+            created
+        }
+        other => other,
     }
 }
 
@@ -113,6 +128,7 @@ impl WorkerPool {
         worker_count: usize,
         channel_depth: usize,
         chunk_pool: Arc<ChunkPool>,
+        root: Arc<RootDir>,
         enable_io_uring: bool,
         ops: Arc<crate::stats::OpCounters>,
     ) -> (Self, Vec<Sender<ExtractTask>>) {
@@ -125,6 +141,7 @@ impl WorkerPool {
             let (sender, rx) = bounded::<ExtractTask>(channel_depth);
             senders.push(sender);
             let pool = Arc::clone(&chunk_pool);
+            let root = Arc::clone(&root);
             let err_flag = Arc::clone(&has_error);
             let err_store = Arc::clone(&last_error);
             let op_counters = Arc::clone(&ops);
@@ -158,80 +175,26 @@ impl WorkerPool {
                         } => {
                             let mode_bits = metadata.mode & 0o7777;
 
-                            // Fast Path: openat with cached parent directory file descriptor.
-                            // In tar archives, files are heavily clustered by directory (e.g. usr/lib64/python3.10/*).
-                            // Caching the parent dir_fd and using openat() reduces Linux VFS path traversal
-                            // from 8+ path components to 1 single component, slashing path_openat CPU overhead by up to 8x.
-                            let fast_file = if let (Some(parent), Some(filename)) = (dest_path.parent(), dest_path.file_name()) {
-                                if dir_cache.as_ref().map(|c| c.path.as_path()) != Some(parent) {
-                                    dir_cache = File::open(parent).ok().map(|file| ParentDirCache {
-                                        path: parent.to_path_buf(),
-                                        file,
-                                    });
-                                }
-
-                                if let Some(ref cache) = dir_cache {
-                                    let dir_fd = cache.file.as_raw_fd();
-                                    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC;
-                                    with_filename_cstr(filename, |cstr| {
-                                        let raw_fd = unsafe {
-                                            libc::openat(dir_fd, cstr.as_ptr(), flags, mode_bits as libc::mode_t)
-                                        };
-                                        if raw_fd >= 0 {
-                                            Ok(unsafe { File::from_raw_fd(raw_fd) })
-                                        } else {
-                                            Err(std::io::Error::last_os_error())
-                                        }
-                                    }).ok()
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-
-                            let mut file = match fast_file {
-                                Some(f) => {
+                            let mut file = match create_file_cached(&root, &mut dir_cache, &dest_path, mode_bits) {
+                                Ok((f, retried)) => {
                                     op_counters.files_created.fetch_add(1, Ordering::Relaxed);
+                                    if retried {
+                                        op_counters.files_create_retried.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     f
                                 }
-                                None => {
-                                    // Fallback path: ensure parent directory exists and remove existing stale file/symlink/dir
-                                    if let Some(parent) = dest_path.parent() {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                    if dest_path.is_dir() {
-                                        let _ = std::fs::remove_dir_all(&dest_path);
-                                    } else {
-                                        let _ = std::fs::remove_file(&dest_path);
-                                    }
-                                    match std::fs::OpenOptions::new()
-                                        .write(true)
-                                        .create(true)
-                                        .truncate(true)
-                                        .mode(mode_bits)
-                                        .open(&dest_path)
-                                    {
-                                        Ok(f) => {
-                                            op_counters.files_created.fetch_add(1, Ordering::Relaxed);
-                                            op_counters.files_create_retried.fetch_add(1, Ordering::Relaxed);
-                                            dir_cache = None;
-                                            f
-                                        }
-                                        Err(e) => {
-                                            let err = std::io::Error::new(
-                                                e.kind(),
-                                                format!("Failed to create file '{:?}': {}", dest_path, e),
-                                            );
-                                            eprintln!("daetar: {}", err);
-                                            pool.return_chunks(payload.handles());
-                                            err_flag.store(true, Ordering::SeqCst);
-                                            *err_store.lock().unwrap() =
-                                                Some(std::io::Error::new(err.kind(), err.to_string()));
-                                            failure.get_or_insert(err);
-                                continue;
-                                        }
-                                    }
+                                Err(e) => {
+                                    let err = std::io::Error::new(
+                                        e.kind(),
+                                        format!("Failed to create file '{:?}': {}", dest_path, e),
+                                    );
+                                    eprintln!("daetar: {}", err);
+                                    pool.return_chunks(payload.handles());
+                                    err_flag.store(true, Ordering::SeqCst);
+                                    *err_store.lock().unwrap() =
+                                        Some(std::io::Error::new(err.kind(), err.to_string()));
+                                    failure.get_or_insert(err);
+                                    continue;
                                 }
                             };
 
@@ -385,7 +348,8 @@ mod tests {
             len: 11,
         };
         let ops = Arc::new(crate::stats::OpCounters::default());
-        let (pool, txs) = WorkerPool::spawn(2, 16, Arc::clone(&chunk_pool), false, ops);
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
+        let (pool, txs) = WorkerPool::spawn(2, 16, Arc::clone(&chunk_pool), root, false, ops);
 
         let task = ExtractTask::SmallFile {
             dest_path: target_file.clone(),

@@ -1,9 +1,8 @@
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use crate::cli::FatSymlinkPolicy;
 use crate::metadata::{apply_file_metadata, FileMetadata};
-use crate::security::jail_symlink_target;
+use crate::rootfs::RootDir;
 
 #[derive(Debug, Clone)]
 pub struct DeferredFatSymlink {
@@ -19,7 +18,7 @@ pub struct DeferredFatSymlink {
 /// Returns Ok(true) if handled immediately, Ok(false) if deferred or skipped.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_symlink_entry(
-    _target_root: &Path,
+    root: &RootDir,
     link_path: &Path,
     raw_target: &Path,
     supports_symlinks: bool,
@@ -31,26 +30,8 @@ pub fn handle_symlink_entry(
     mtime: i64,
 ) -> std::io::Result<bool> {
     if supports_symlinks {
-        // Optimistic symlink creation:
-        // Attempt symlink creation directly. Only if it fails (e.g. existing stale symlink or missing parent)
-        // do we remove the existing entry or ensure parent directory, avoiding 24,000+ phantom unlink() calls.
-        if let Err(e) = symlink(raw_target, link_path) {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                if link_path.is_dir() {
-                    let _ = std::fs::remove_dir_all(link_path);
-                } else {
-                    let _ = std::fs::remove_file(link_path);
-                }
-                symlink(raw_target, link_path)?;
-            } else if e.kind() == std::io::ErrorKind::NotFound {
-                if let Some(parent) = link_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                symlink(raw_target, link_path)?;
-            } else {
-                return Err(e);
-            }
-        }
+        // Jailed creation: parents are resolved inside the root and an existing entry is replaced.
+        root.symlink(link_path, raw_target)?;
         return Ok(true);
     }
 
@@ -88,64 +69,54 @@ pub fn handle_symlink_entry(
     }
 }
 
-/// Resolves all deferred FAT symlinks by copying target files onto the destination.
-/// Resolves symlink chains and verifies the target exists within target_root.
+/// Resolves all deferred FAT symlinks by copying their targets onto the link paths.
+///
+/// Targets are resolved by the kernel *inside* the root (chains, `..` and absolute links
+/// included), so a link can never make us read a host file.
 pub fn resolve_deferred_fat_symlinks(
-    target_root: &Path,
+    root: &RootDir,
     deferred: Vec<DeferredFatSymlink>,
 ) -> std::io::Result<u64> {
     let mut resolved_count = 0u64;
 
     for item in deferred {
-        if let Some(parent) = item.link_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Jail initial target path
-        let initial_target = jail_symlink_target(target_root, &item.link_path, &item.raw_target)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
-
-        // Follow symlink chains (up to 16 hops to prevent circular loops)
-        let mut final_target = initial_target;
-        let mut hops = 0;
-        while final_target.is_symlink() {
-            hops += 1;
-            if hops > 16 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Symlink loop detected while resolving '{:?}'", item.link_path),
-                ));
-            }
-            let link_dest = std::fs::read_link(&final_target)?;
-            final_target = jail_symlink_target(target_root, &final_target, &link_dest)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
-        }
-
-        if !final_target.is_file() {
+        let mut source = root
+            .open_symlink_target(&item.link_path, &item.raw_target)
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Cannot resolve FAT symlink '{:?}' -> '{:?}': {}",
+                        item.link_path, item.raw_target, e
+                    ),
+                )
+            })?;
+        if !source.metadata()?.is_file() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::InvalidInput,
                 format!(
-                    "Dangling FAT symlink target '{:?}' for symlink '{:?}'",
-                    final_target, item.link_path
+                    "FAT symlink '{:?}' -> '{:?}' does not point to a regular file",
+                    item.link_path, item.raw_target
                 ),
             ));
         }
 
-        // Perform regular file copy onto the FAT destination
-        std::fs::copy(&final_target, &item.link_path)?;
+        let name = item.link_path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlink path has no file name")
+        })?;
+        let parent = root.ensure_parent(&item.link_path)?;
+        let (mut dest, _) = root.create_file(&parent, name, item.mode & 0o7777)?;
+        std::io::copy(&mut source, &mut dest)?;
 
-        // Apply metadata to copied file
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&item.link_path) {
-            let meta = FileMetadata {
-                uid: item.uid,
-                gid: item.gid,
-                mode: item.mode,
-                mtime: item.mtime,
-                atime: None,
-                xattrs: std::collections::HashMap::new(),
-            };
-            let _ = apply_file_metadata(&file, &meta, None);
-        }
+        let meta = FileMetadata {
+            uid: item.uid,
+            gid: item.gid,
+            mode: item.mode,
+            mtime: item.mtime,
+            atime: None,
+            xattrs: std::collections::HashMap::new(),
+        };
+        let _ = apply_file_metadata(&dest, &meta, None);
 
         resolved_count += 1;
     }
@@ -181,7 +152,8 @@ mod tests {
             mtime: 1700000000,
         }];
 
-        let count = resolve_deferred_fat_symlinks(target_root, deferred).unwrap();
+        let root = RootDir::open(target_root).unwrap();
+        let count = resolve_deferred_fat_symlinks(&root, deferred).unwrap();
         assert_eq!(count, 1);
 
         assert!(vmlinuz_link.is_file());
@@ -205,7 +177,8 @@ mod tests {
             mtime: 1700000000,
         }];
 
-        let result = resolve_deferred_fat_symlinks(target_root, deferred);
+        let root = RootDir::open(target_root).unwrap();
+        let result = resolve_deferred_fat_symlinks(&root, deferred);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }

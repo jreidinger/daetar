@@ -13,6 +13,7 @@ smallvec = { version = "1.13", features = ["union"] }
 nix = { version = "0.29", features = ["fs", "ioctl", "user"] }
 xattr = "1.3"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 io-uring = { version = "0.7", features = ["bindgen"] }
 
 [dev-dependencies]

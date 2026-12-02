@@ -1,9 +1,9 @@
+use crate::rootfs::RootDir;
 use crate::stats::OpCounters;
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static IS_ROOT: AtomicBool = AtomicBool::new(false);
@@ -37,6 +37,15 @@ pub struct DirMetadata {
     pub mtime: i64,
     pub atime: Option<i64>,
     pub xattrs: HashMap<String, Vec<u8>>,
+}
+
+/// Converts seconds since the epoch (possibly negative) to a `SystemTime`.
+fn system_time(secs: i64) -> std::time::SystemTime {
+    if secs >= 0 {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+    } else {
+        std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(secs.unsigned_abs())
+    }
 }
 
 /// Applies metadata to an open regular file in the strict kernel sequence:
@@ -117,17 +126,8 @@ pub fn apply_file_metadata(
     if let Some(o) = ops {
         o.futimens_calls.fetch_add(1, Ordering::Relaxed);
     }
-    let atime_sec = meta.atime.unwrap_or(meta.mtime);
-    let atime_system = if atime_sec >= 0 {
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(atime_sec as u64)
-    } else {
-        std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs((-atime_sec) as u64)
-    };
-    let mtime_system = if meta.mtime >= 0 {
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(meta.mtime as u64)
-    } else {
-        std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs((-meta.mtime) as u64)
-    };
+    let atime_system = system_time(meta.atime.unwrap_or(meta.mtime));
+    let mtime_system = system_time(meta.mtime);
 
     let times = std::fs::FileTimes::new()
         .set_accessed(atime_system)
@@ -165,40 +165,17 @@ fn set_fd_xattr(fd: std::os::unix::io::RawFd, key: &str, val: &[u8]) -> std::io:
     }
 }
 
-/// Sets an extended attribute on a path via libc
-fn set_path_xattr(path: &Path, key: &str, val: &[u8]) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid path"))?;
-    let c_key = CString::new(key)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid xattr key"))?;
-
-    let ret = unsafe {
-        libc::setxattr(
-            c_path.as_ptr(),
-            c_key.as_ptr(),
-            val.as_ptr() as *const libc::c_void,
-            val.len(),
-            0,
-        )
-    };
-
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
 /// Applies directory metadata in reverse depth order so child writes never overwrite
-/// parent directory mtimes:
-/// 1. chown
-/// 2. chmod
-/// 3. setxattr
-/// 4. utimensat
-pub fn apply_deferred_directory_metadata(mut dirs: Vec<DirMetadata>) -> std::io::Result<()> {
+/// parent directory mtimes. Each directory is opened inside the jailed root (never following a
+/// symlink in its last component) and metadata is applied through the descriptor:
+/// 1. fchown
+/// 2. fchmod
+/// 3. fsetxattr
+/// 4. futimens
+pub fn apply_deferred_directory_metadata(
+    root: &RootDir,
+    mut dirs: Vec<DirMetadata>,
+) -> std::io::Result<()> {
     // Sort deepest first (longest path component count first, then reverse path)
     dirs.sort_by(|a, b| {
         b.path
@@ -208,17 +185,29 @@ pub fn apply_deferred_directory_metadata(mut dirs: Vec<DirMetadata>) -> std::io:
             .then_with(|| b.path.cmp(&a.path))
     });
 
+    let is_root = is_root();
     for dir in dirs {
-        if !dir.path.exists() {
-            continue;
-        }
+        // A later archive entry may have replaced the directory by a file or symlink, or removed it.
+        let fd = match root.open_dir(&dir.path, false) {
+            Ok(fd) => fd,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::ELOOP)
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        };
+        let file = File::from(fd);
+        let raw_fd = file.as_raw_fd();
 
         // 1. chown
-        let is_root = is_root();
         if !is_root || dir.uid != 0 || dir.gid != 0 {
             let uid = nix::unistd::Uid::from_raw(dir.uid as u32);
             let gid = nix::unistd::Gid::from_raw(dir.gid as u32);
-            if let Err(e) = nix::unistd::chown(&dir.path, Some(uid), Some(gid)) {
+            if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
                 if e != nix::errno::Errno::EPERM {
                     return Err(std::io::Error::from_raw_os_error(e as i32));
                 }
@@ -226,17 +215,16 @@ pub fn apply_deferred_directory_metadata(mut dirs: Vec<DirMetadata>) -> std::io:
         }
 
         // 2. chmod
-        let mode_bits = dir.mode & 0o7777;
-        let perms = std::fs::Permissions::from_mode(mode_bits);
-        if let Err(e) = std::fs::set_permissions(&dir.path, perms) {
-            if e.raw_os_error() != Some(libc::EPERM) {
-                return Err(e);
+        let mode = nix::sys::stat::Mode::from_bits_truncate(dir.mode & 0o7777);
+        if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
+            if e != nix::errno::Errno::EPERM {
+                return Err(std::io::Error::from_raw_os_error(e as i32));
             }
         }
 
         // 3. setxattr
         for (key, val) in &dir.xattrs {
-            if let Err(e) = set_path_xattr(&dir.path, key, val) {
+            if let Err(e) = set_fd_xattr(raw_fd, key, val) {
                 let raw_err = e.raw_os_error().unwrap_or(0);
                 if raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP && raw_err != libc::EPERM {
                     return Err(e);
@@ -244,23 +232,11 @@ pub fn apply_deferred_directory_metadata(mut dirs: Vec<DirMetadata>) -> std::io:
             }
         }
 
-        // 4. utimensat (restores directory mtime and atime last!)
-        let atime_sec = dir.atime.unwrap_or(dir.mtime);
-        let atime_system = if atime_sec >= 0 {
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(atime_sec as u64)
-        } else {
-            std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs((-atime_sec) as u64)
-        };
-        let mtime_system = if dir.mtime >= 0 {
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(dir.mtime as u64)
-        } else {
-            std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs((-dir.mtime) as u64)
-        };
-
+        // 4. futimens (restores directory mtime and atime last!)
         let times = std::fs::FileTimes::new()
-            .set_accessed(atime_system)
-            .set_modified(mtime_system);
-        if let Err(e) = std::fs::set_times(&dir.path, times) {
+            .set_accessed(system_time(dir.atime.unwrap_or(dir.mtime)))
+            .set_modified(system_time(dir.mtime));
+        if let Err(e) = file.set_times(times) {
             let raw_err = e.raw_os_error().unwrap_or(0);
             if raw_err != libc::EPERM && raw_err != libc::ENOTSUP && raw_err != libc::EOPNOTSUPP {
                 return Err(e);
@@ -299,6 +275,7 @@ pub fn parse_pax_xattrs<R: std::io::Read>(entry: &mut tar::Entry<R>) -> HashMap<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     #[test]
@@ -352,7 +329,8 @@ mod tests {
             },
         ];
 
-        apply_deferred_directory_metadata(dir_metas).unwrap();
+        let root = RootDir::open(dir.path()).unwrap();
+        apply_deferred_directory_metadata(&root, dir_metas).unwrap();
 
         let parent_stat = std::fs::metadata(&parent).unwrap();
         let child_stat = std::fs::metadata(&child).unwrap();

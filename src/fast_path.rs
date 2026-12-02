@@ -2,19 +2,23 @@ use crossbeam_channel::Sender;
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::metadata::FileMetadata;
+use crate::rootfs::RootDir;
 use crate::task::ExtractTask;
 
 pub struct FastPathStreamer {
+    root: Arc<RootDir>,
     big_buffer_size: usize,
     stream_buf: Vec<u8>,
 }
 
 impl FastPathStreamer {
-    pub fn new(big_buffer_size: usize) -> Self {
+    pub fn new(root: Arc<RootDir>, big_buffer_size: usize) -> Self {
         let chunk_size = big_buffer_size.min(1024 * 1024);
         Self {
+            root,
             big_buffer_size,
             stream_buf: vec![0u8; chunk_size],
         }
@@ -32,33 +36,12 @@ impl FastPathStreamer {
         target_tx: &Sender<ExtractTask>,
         metadata: FileMetadata,
     ) -> std::io::Result<u64> {
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        use std::os::unix::fs::OpenOptionsExt;
         let mode_bits = metadata.mode & 0o7777;
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode_bits)
-            .open(dest_path)
-        {
-            Ok(f) => f,
-            Err(_) => {
-                if dest_path.is_dir() {
-                    let _ = std::fs::remove_dir_all(dest_path);
-                } else {
-                    let _ = std::fs::remove_file(dest_path);
-                }
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(mode_bits)
-                    .open(dest_path)?
-            }
-        };
+        let name = dest_path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+        })?;
+        let parent = self.root.ensure_parent(dest_path)?;
+        let (mut file, _) = self.root.create_file(&parent, name, mode_bits)?;
 
         // Extent Pre-allocation: prevents fragmentation and guarantees contiguous blocks
         if supports_fallocate && file_size > 0 {
@@ -136,8 +119,9 @@ mod tests {
         let mut entries = archive.entries().unwrap();
         let mut entry = entries.next().unwrap().unwrap();
 
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
         let (tx, rx) = bounded(4);
-        let mut streamer = FastPathStreamer::new(64 * 1024);
+        let mut streamer = FastPathStreamer::new(root, 64 * 1024);
 
         let metadata = FileMetadata {
             uid: 1000,
