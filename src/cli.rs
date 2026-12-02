@@ -50,7 +50,12 @@ pub struct Cli {
     pub memory_limit: String,
 
     /// Override automatic worker thread pool sizing (excludes main reader thread)
-    #[arg(short, long, value_name = "N")]
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
     pub workers: Option<usize>,
 
     /// Override hardware-detected I/O profile

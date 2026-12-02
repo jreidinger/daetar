@@ -14,3 +14,4 @@ pub mod symlink;
 pub mod task;
 pub mod timestamp;
 pub mod worker;
+pub mod worker_plan;

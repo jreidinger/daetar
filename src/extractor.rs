@@ -22,6 +22,7 @@ use crate::stats::ExtractionStats;
 use crate::symlink::{handle_symlink_entry, resolve_deferred_fat_symlinks, DeferredFatSymlink};
 use crate::task::{ExtractTask, TaskPayload};
 use crate::worker::WorkerPool;
+use crate::worker_plan::WorkerPlan;
 
 fn hash_directory(parent: &Path, num_workers: usize) -> usize {
     if num_workers <= 1 {
@@ -92,29 +93,22 @@ impl<'a> Extractor<'a> {
         // 1. Initialize Slab Buffer Pool
         let chunk_pool = ChunkPool::new(self.budget.chunk_count, self.budget.chunk_size);
 
-        // 2. Compute Worker Pool Concurrency
-        let cpus = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(4);
-        let parallel_workers = self.cli.workers.unwrap_or_else(|| (cpus / 2).clamp(2, 16));
-        let rotary_workers = if self.mount_table.has_rotational_mount() {
-            self.cli.workers.unwrap_or(2)
-        } else {
-            0
-        };
+        // 2. Decide Worker Pool Concurrency (recorded so the report shows what really ran)
+        let plan = WorkerPlan::detect(self.cli, self.mount_table);
+        self.stats.workers = plan;
 
         // 3. Spawn Parallel and Rotary Worker Pools with Dedicated Channels
         let (parallel_pool, parallel_txs) = WorkerPool::spawn(
-            parallel_workers,
+            plan.parallel,
             self.budget.parallel_channel_depth,
             std::sync::Arc::clone(&root),
             true, // enable io_uring with automatic fallback
             std::sync::Arc::clone(&self.stats.ops),
         );
 
-        let (rotary_pool, rotary_txs) = if rotary_workers > 0 {
+        let (rotary_pool, rotary_txs) = if plan.rotary > 0 {
             let (pool, txs) = WorkerPool::spawn(
-                rotary_workers,
+                plan.rotary,
                 self.budget.rotary_channel_depth,
                 std::sync::Arc::clone(&root),
                 false, // rotary uses standard sequential POSIX writes

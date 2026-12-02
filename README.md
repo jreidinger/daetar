@@ -37,7 +37,7 @@ Daetar sits at the end of a decompression pipeline (e.g., `zstd -d -T0 | daetar 
 | `-t, --target <PATH>` | Directory path | *Required* | Root directory of the mounted target filesystem hierarchy. |
 | `--fat-symlinks <POLICY>` | `copy`, `skip`, `warn`, `error` | `error` | Behavior when encountering symlinks on filesystems without symlink support (e.g., FAT `/boot`). |
 | `--memory-limit <SIZE\|auto>` | `auto` or size (e.g., `128M`, `2G`) | `auto` | Memory budget for buffer pools and queues. `auto` scales dynamically based on host RAM. |
-| `-w, --workers <N>` | Integer | Auto (CPU/Storage) | Override automatic worker thread pool sizing (excludes main reader thread). Configures parallel NVMe/SSD workers; rotary workers clamp to `clamp(N / 2, 2, 4)`. |
+| `-w, --workers <N>` | Integer (>= 1) | Auto (CPU/Storage) | Override automatic worker thread pool sizing (excludes main reader thread). Configures parallel NVMe/SSD workers; rotary workers clamp to `clamp(N / 2, 2, 4)`. |
 | `--io-profile <MODE>` | `auto`, `parallel`, `sequential` | `auto` | Override hardware-detected I/O profile. |
 | `--stats` | Flag (boolean) | `false` | Print detailed phase timings, throughput, and bottleneck diagnostics to `stderr` upon completion. |
 

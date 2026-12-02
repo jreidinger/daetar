@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::worker_plan::WorkerPlan;
+
 #[derive(Debug, Default)]
 pub struct OpCounters {
     pub files_created: AtomicU64,
@@ -46,6 +48,9 @@ pub struct ExtractionStats {
     pub backpressure_stall_duration: Duration,
     pub upstream_starvation_duration: Duration,
 
+    /// Worker threads actually used.
+    pub workers: WorkerPlan,
+
     pub ops: Arc<OpCounters>,
 }
 
@@ -78,6 +83,8 @@ impl ExtractionStats {
 
             backpressure_stall_duration: Duration::ZERO,
             upstream_starvation_duration: Duration::ZERO,
+
+            workers: WorkerPlan::default(),
 
             ops: Arc::new(OpCounters::default()),
         }
