@@ -72,7 +72,15 @@ mod tests {
     #[test]
     fn well_formed_fields_are_read() {
         let a = read_attrs(&header_with(|_| {}), Path::new("f")).unwrap();
-        assert_eq!(a, EntryAttrs { uid: 1234, gid: 5678, mode: 0o4755, mtime: Timestamp::from_secs(1_700_000_000) });
+        assert_eq!(
+            a,
+            EntryAttrs {
+                uid: 1234,
+                gid: 5678,
+                mode: 0o4755,
+                mtime: Timestamp::from_secs(1_700_000_000)
+            }
+        );
     }
 
     #[test]
@@ -84,7 +92,15 @@ mod tests {
                 }
             });
             let a = read_attrs(&h, Path::new("f")).unwrap();
-            assert_eq!(a, EntryAttrs { uid: 0, gid: 0, mode: 0, mtime: Timestamp::from_secs(0) });
+            assert_eq!(
+                a,
+                EntryAttrs {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0,
+                    mtime: Timestamp::from_secs(0)
+                }
+            );
         }
     }
 
@@ -105,7 +121,10 @@ mod tests {
             b[UID].fill(0);
             b[GID].copy_from_slice(b"zzzzzzz\0");
         });
-        assert!(read_attrs(&h, Path::new("f")).unwrap_err().to_string().contains("gid"));
+        assert!(read_attrs(&h, Path::new("f"))
+            .unwrap_err()
+            .to_string()
+            .contains("gid"));
     }
 
     #[test]

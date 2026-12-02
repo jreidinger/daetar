@@ -103,7 +103,10 @@ pub fn resolve_deferred_fat_symlinks(
         }
 
         let name = item.link_path.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlink path has no file name")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "symlink path has no file name",
+            )
         })?;
         let parent = root.ensure_parent(&item.link_path)?;
         let (mut dest, _) = root.create_file(&parent, name, item.mode & 0o7777)?;

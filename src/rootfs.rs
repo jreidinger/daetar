@@ -15,8 +15,8 @@
 //! and create every file in it with a single `openat(fd, name, O_CREAT | O_EXCL | O_NOFOLLOW)`.
 
 use std::ffi::OsStr;
-use std::fs::File;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -28,7 +28,9 @@ use rustix::io::Errno;
 /// Mode of directories created implicitly or eagerly; final metadata is applied at stream end.
 pub const DEFAULT_DIR_MODE: u32 = 0o755;
 
-const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
 const JAILED: ResolveFlags = ResolveFlags::IN_ROOT.union(ResolveFlags::NO_MAGICLINKS);
 
 fn dir_mode() -> Mode {
@@ -112,7 +114,10 @@ impl RootDir {
                  seccomp profile if running in a container."
             );
         }
-        Ok(Self { path: target.to_path_buf(), fd })
+        Ok(Self {
+            path: target.to_path_buf(),
+            fd,
+        })
     }
 
     /// Absolute path of the root as given at construction.
@@ -125,7 +130,11 @@ impl RootDir {
         abs.strip_prefix(&self.path).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("'{}' is outside the extraction root '{}'", abs.display(), self.path.display()),
+                format!(
+                    "'{}' is outside the extraction root '{}'",
+                    abs.display(),
+                    self.path.display()
+                ),
             )
         })
     }
@@ -137,7 +146,11 @@ impl RootDir {
         if !follow_last {
             flags |= OFlags::NOFOLLOW;
         }
-        let rel = if rel.as_os_str().is_empty() { Path::new(".") } else { rel };
+        let rel = if rel.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            rel
+        };
         fs::openat2(&self.fd, rel, flags, Mode::empty(), JAILED)
     }
 
@@ -252,7 +265,14 @@ impl RootDir {
 
     /// Creates a FIFO or device node at `abs`, replacing whatever is there. Device nodes need
     /// `CAP_MKNOD`; the kernel's `EPERM` is returned to the caller unchanged.
-    pub fn mknod(&self, abs: &Path, kind: NodeKind, mode: u32, major: u32, minor: u32) -> io::Result<()> {
+    pub fn mknod(
+        &self,
+        abs: &Path,
+        kind: NodeKind,
+        mode: u32,
+        major: u32,
+        minor: u32,
+    ) -> io::Result<()> {
         let name = self.entry_name(abs)?;
         let parent = self.ensure_parent(abs)?;
         let mode = Mode::from_bits_truncate((mode & 0o7777) as _);
@@ -279,7 +299,13 @@ impl RootDir {
         match fs::linkat(&tparent, tname, &lparent, lname, AtFlags::empty()) {
             Err(Errno::EXIST) => {
                 remove_at(&lparent, lname)?;
-                Ok(fs::linkat(&tparent, tname, &lparent, lname, AtFlags::empty())?)
+                Ok(fs::linkat(
+                    &tparent,
+                    tname,
+                    &lparent,
+                    lname,
+                    AtFlags::empty(),
+                )?)
             }
             other => Ok(other?),
         }
@@ -288,7 +314,12 @@ impl RootDir {
     /// Creates the regular file `name` in `parent` with `O_CREAT | O_EXCL` (never following a
     /// symlink). An existing entry is removed and creation retried; the flag reports whether that
     /// happened.
-    pub fn create_file(&self, parent: impl AsFd, name: &OsStr, mode: u32) -> io::Result<(File, bool)> {
+    pub fn create_file(
+        &self,
+        parent: impl AsFd,
+        name: &OsStr,
+        mode: u32,
+    ) -> io::Result<(File, bool)> {
         const FLAGS: OFlags = OFlags::CREATE
             .union(OFlags::EXCL)
             .union(OFlags::WRONLY)
@@ -308,7 +339,9 @@ impl RootDir {
 
     /// Opens `abs` for reading, following symlinks but only inside the root.
     pub fn open_read(&self, abs: &Path) -> io::Result<File> {
-        Ok(self.open_in_root(self.rel(abs)?, OFlags::RDONLY, true)?.into())
+        Ok(self
+            .open_in_root(self.rel(abs)?, OFlags::RDONLY, true)?
+            .into())
     }
 
     /// Resolves `link_target` of a symlink stored at `abs_link` (relative targets start at the
@@ -320,9 +353,15 @@ impl RootDir {
         let lookup = if link_target.is_absolute() {
             link_target.to_path_buf()
         } else {
-            self.rel(abs_link)?.parent().unwrap_or(Path::new("")).join(link_target)
+            self.rel(abs_link)?
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join(link_target)
         };
-        let lookup: PathBuf = lookup.components().filter(|c| !matches!(c, Component::RootDir)).collect();
+        let lookup: PathBuf = lookup
+            .components()
+            .filter(|c| !matches!(c, Component::RootDir))
+            .collect();
         Ok(self.open_in_root(&lookup, OFlags::RDONLY, true)?.into())
     }
 }
@@ -345,7 +384,9 @@ mod tests {
 
     fn write(rd: &RootDir, abs: &Path, data: &[u8]) {
         let parent = rd.ensure_parent(abs).unwrap();
-        let (mut f, _) = rd.create_file(&parent, abs.file_name().unwrap(), 0o644).unwrap();
+        let (mut f, _) = rd
+            .create_file(&parent, abs.file_name().unwrap(), 0o644)
+            .unwrap();
         f.write_all(data).unwrap();
     }
 
@@ -457,14 +498,20 @@ mod tests {
         write(&rd, &rd.path().join("target"), b"data");
         std::fs::write(rd.path().join("old"), b"old").unwrap();
 
-        rd.hard_link(&rd.path().join("target"), &rd.path().join("old")).unwrap();
+        rd.hard_link(&rd.path().join("target"), &rd.path().join("old"))
+            .unwrap();
         assert_eq!(std::fs::read(rd.path().join("old")).unwrap(), b"data");
 
-        rd.symlink(&rd.path().join("old"), Path::new("target")).unwrap();
-        assert_eq!(std::fs::read_link(rd.path().join("old")).unwrap(), Path::new("target"));
+        rd.symlink(&rd.path().join("old"), Path::new("target"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_link(rd.path().join("old")).unwrap(),
+            Path::new("target")
+        );
 
         // Linking a path to itself must never delete it.
-        rd.hard_link(&rd.path().join("target"), &rd.path().join("target")).unwrap();
+        rd.hard_link(&rd.path().join("target"), &rd.path().join("target"))
+            .unwrap();
         assert_eq!(std::fs::read(rd.path().join("target")).unwrap(), b"data");
     }
 
@@ -473,11 +520,16 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
         let (_outer, rd) = setup();
         std::fs::write(rd.path().join("pipe"), b"old").unwrap();
-        rd.mknod(&rd.path().join("pipe"), NodeKind::Fifo, 0o600, 0, 0).unwrap();
-        assert!(std::fs::symlink_metadata(rd.path().join("pipe")).unwrap().file_type().is_fifo());
+        rd.mknod(&rd.path().join("pipe"), NodeKind::Fifo, 0o600, 0, 0)
+            .unwrap();
+        assert!(std::fs::symlink_metadata(rd.path().join("pipe"))
+            .unwrap()
+            .file_type()
+            .is_fifo());
 
         // Missing parents are created.
-        rd.mknod(&rd.path().join("a/b/pipe2"), NodeKind::Fifo, 0o600, 0, 0).unwrap();
+        rd.mknod(&rd.path().join("a/b/pipe2"), NodeKind::Fifo, 0o600, 0, 0)
+            .unwrap();
         assert!(rd.path().join("a/b/pipe2").exists());
     }
 
@@ -488,7 +540,10 @@ mod tests {
         let result = rd.mknod(&rd.path().join("null"), NodeKind::CharDevice, 0o666, 1, 3);
         if nix::unistd::geteuid().is_root() {
             result.unwrap();
-            assert!(std::fs::symlink_metadata(rd.path().join("null")).unwrap().file_type().is_char_device());
+            assert!(std::fs::symlink_metadata(rd.path().join("null"))
+                .unwrap()
+                .file_type()
+                .is_char_device());
         } else {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
         }
@@ -502,11 +557,16 @@ mod tests {
 
         let link = rd.path().join("boot/vmlinuz");
         let mut s = String::new();
-        rd.open_symlink_target(&link, Path::new("vmlinuz-1")).unwrap().read_to_string(&mut s).unwrap();
+        rd.open_symlink_target(&link, Path::new("vmlinuz-1"))
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
         assert_eq!(s, "kernel");
 
         // `../../secret` is clamped at the root, so the host file is unreachable.
-        let err = rd.open_symlink_target(&link, Path::new("../../secret")).unwrap_err();
+        let err = rd
+            .open_symlink_target(&link, Path::new("../../secret"))
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 

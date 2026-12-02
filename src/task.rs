@@ -30,8 +30,5 @@ pub enum ExtractTask {
         metadata: FileMetadata,
     },
     /// Offloaded metadata application and close for large files
-    FinalizeBigFile {
-        file: File,
-        metadata: FileMetadata,
-    },
+    FinalizeBigFile { file: File, metadata: FileMetadata },
 }

@@ -74,7 +74,10 @@ pub struct DirMetadata {
 /// Narrows a tar uid/gid to the kernel's 32-bit id; larger values cannot exist on Linux.
 fn id_u32(value: u64, what: &str) -> std::io::Result<u32> {
     u32::try_from(value).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} {value} is out of range"))
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{what} {value} is out of range"),
+        )
     })
 }
 
@@ -158,7 +161,9 @@ pub fn apply_file_metadata(
     }
     // Like GNU tar, access time is set to the modification time.
     let when = meta.mtime.to_system_time();
-    let times = std::fs::FileTimes::new().set_accessed(when).set_modified(when);
+    let times = std::fs::FileTimes::new()
+        .set_accessed(when)
+        .set_modified(when);
     if let Err(e) = file.set_times(times) {
         let raw_err = e.raw_os_error().unwrap_or(0);
         if !meta.policy.tolerates(raw_err) {
@@ -182,7 +187,11 @@ pub struct NodeMetadata {
 
 /// Applies ownership, mode and timestamps to the entry `path` itself, never following a symlink
 /// (so a symlink's target is untouched). Order matches files: chown, chmod, utimens.
-pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata) -> std::io::Result<()> {
+pub fn apply_nofollow_metadata(
+    root: &RootDir,
+    path: &Path,
+    meta: &NodeMetadata,
+) -> std::io::Result<()> {
     use rustix::fs::{chmodat, chownat, utimensat, AtFlags, Mode, Timestamps};
     use rustix::fs::{Gid, Uid};
 
@@ -196,16 +205,33 @@ pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata)
     if is_root() && (meta.uid != 0 || meta.gid != 0) {
         let uid = Uid::from_raw(id_u32(meta.uid, "uid")?);
         let gid = Gid::from_raw(id_u32(meta.gid, "gid")?);
-        tolerate(chownat(&dir, name, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW))?;
+        tolerate(chownat(
+            &dir,
+            name,
+            Some(uid),
+            Some(gid),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ))?;
     }
 
     // Only used for nodes we just created, never for symlinks.
     if let Some(mode) = meta.mode {
-        tolerate(chmodat(&dir, name, Mode::from_bits_truncate((mode & 0o7777) as _), AtFlags::empty()))?;
+        tolerate(chmodat(
+            &dir,
+            name,
+            Mode::from_bits_truncate((mode & 0o7777) as _),
+            AtFlags::empty(),
+        ))?;
     }
 
-    let ts = rustix::fs::Timespec { tv_sec: meta.mtime.sec, tv_nsec: meta.mtime.nsec as _ };
-    let times = Timestamps { last_access: ts, last_modification: ts };
+    let ts = rustix::fs::Timespec {
+        tv_sec: meta.mtime.sec,
+        tv_nsec: meta.mtime.nsec as _,
+    };
+    let times = Timestamps {
+        last_access: ts,
+        last_modification: ts,
+    };
     tolerate(utimensat(&dir, name, &times, AtFlags::SYMLINK_NOFOLLOW))
 }
 
@@ -390,25 +416,53 @@ mod tests {
         std::fs::write(&target, b"x").unwrap();
         std::fs::File::open(&target)
             .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(Timestamp::from_secs(1_000_000_000).to_system_time()))
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(Timestamp::from_secs(1_000_000_000).to_system_time()),
+            )
             .unwrap();
         std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
 
-        let meta = NodeMetadata { uid: 0, gid: 0, mode: None, mtime: Timestamp::from_secs(1_700_000_000), policy: PermissionPolicy::Tolerant };
+        let meta = NodeMetadata {
+            uid: 0,
+            gid: 0,
+            mode: None,
+            mtime: Timestamp::from_secs(1_700_000_000),
+            policy: PermissionPolicy::Tolerant,
+        };
         apply_nofollow_metadata(&root, &dir.path().join("link"), &meta).unwrap();
 
-        let link_mtime = std::fs::symlink_metadata(dir.path().join("link")).unwrap().mtime();
+        let link_mtime = std::fs::symlink_metadata(dir.path().join("link"))
+            .unwrap()
+            .mtime();
         assert_eq!(link_mtime, 1_700_000_000);
-        assert_eq!(std::fs::metadata(&target).unwrap().mtime(), 1_000_000_000, "target was modified");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().mtime(),
+            1_000_000_000,
+            "target was modified"
+        );
     }
 
     #[test]
     fn nofollow_metadata_sets_mode_on_nodes() {
         let dir = tempdir().unwrap();
         let root = RootDir::open(dir.path()).unwrap();
-        root.mknod(&dir.path().join("pipe"), crate::rootfs::NodeKind::Fifo, 0o600, 0, 0).unwrap();
+        root.mknod(
+            &dir.path().join("pipe"),
+            crate::rootfs::NodeKind::Fifo,
+            0o600,
+            0,
+            0,
+        )
+        .unwrap();
 
-        let meta = NodeMetadata { uid: 0, gid: 0, mode: Some(0o660), mtime: Timestamp::from_secs(1_700_000_000), policy: PermissionPolicy::Tolerant };
+        let meta = NodeMetadata {
+            uid: 0,
+            gid: 0,
+            mode: Some(0o660),
+            mtime: Timestamp::from_secs(1_700_000_000),
+            policy: PermissionPolicy::Tolerant,
+        };
         apply_nofollow_metadata(&root, &dir.path().join("pipe"), &meta).unwrap();
 
         let st = std::fs::symlink_metadata(dir.path().join("pipe")).unwrap();
@@ -442,7 +496,10 @@ mod tests {
 
     #[test]
     fn policy_for_mount_is_tolerant_without_ownership_support() {
-        assert_eq!(PermissionPolicy::for_mount(false), PermissionPolicy::Tolerant);
+        assert_eq!(
+            PermissionPolicy::for_mount(false),
+            PermissionPolicy::Tolerant
+        );
         // ENOTSUP is never fatal; EPERM only under Strict.
         assert!(PermissionPolicy::Strict.tolerates(libc::ENOTSUP));
         assert!(!PermissionPolicy::Strict.tolerates(libc::EPERM));

@@ -9,8 +9,8 @@ use common::{extract, TarBuilder};
 use daetar::buffer_pool::ChunkPool;
 use daetar::metadata::FileMetadata;
 use daetar::stats::OpCounters;
-use daetar::timestamp::Timestamp;
 use daetar::task::{ExtractTask, TaskPayload};
+use daetar::timestamp::Timestamp;
 use daetar::worker::WorkerPool;
 use tempfile::tempdir;
 
@@ -95,5 +95,9 @@ fn failed_worker_returns_queued_chunks() {
     drop(txs);
 
     assert!(workers.drain().is_err());
-    assert_eq!(pool.active_checkouts(), 0, "chunks leaked after worker failure");
+    assert_eq!(
+        pool.active_checkouts(),
+        0,
+        "chunks leaked after worker failure"
+    );
 }

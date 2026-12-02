@@ -28,9 +28,18 @@ fn global_and_local_pax_mtime_override_the_header() {
     extract(target.path(), tar).unwrap();
 
     assert_eq!(mtime(&target.path().join("before")), (5, 0));
-    assert_eq!(mtime(&target.path().join("global")), (1_000_000_000, 500_000_000));
-    assert_eq!(mtime(&target.path().join("local")), (1_700_000_000, 250_000_000));
-    assert_eq!(mtime(&target.path().join("after-local")), (1_000_000_000, 500_000_000));
+    assert_eq!(
+        mtime(&target.path().join("global")),
+        (1_000_000_000, 500_000_000)
+    );
+    assert_eq!(
+        mtime(&target.path().join("local")),
+        (1_700_000_000, 250_000_000)
+    );
+    assert_eq!(
+        mtime(&target.path().join("after-local")),
+        (1_000_000_000, 500_000_000)
+    );
 }
 
 #[test]
@@ -46,8 +55,14 @@ fn fractional_pax_mtime_applies_to_directories_and_symlinks() {
     extract(target.path(), tar).unwrap();
 
     // The directory's time is restored last, so creating `d/f` inside it must not change it.
-    assert_eq!(mtime(&target.path().join("d")), (1_600_000_000, 125_000_000));
-    assert_eq!(mtime(&target.path().join("link")), (1_600_000_000, 125_000_000));
+    assert_eq!(
+        mtime(&target.path().join("d")),
+        (1_600_000_000, 125_000_000)
+    );
+    assert_eq!(
+        mtime(&target.path().join("link")),
+        (1_600_000_000, 125_000_000)
+    );
 }
 
 #[test]
@@ -70,8 +85,14 @@ fn pax_xattrs_global_and_local_are_merged() {
     extract(target.path(), tar).unwrap();
 
     let f = target.path().join("f");
-    assert_eq!(xattr::get(&f, "user.default").unwrap().as_deref(), Some(&b"g"[..]));
-    assert_eq!(xattr::get(&f, "user.own").unwrap().as_deref(), Some(&b"l"[..]));
+    assert_eq!(
+        xattr::get(&f, "user.default").unwrap().as_deref(),
+        Some(&b"g"[..])
+    );
+    assert_eq!(
+        xattr::get(&f, "user.own").unwrap().as_deref(),
+        Some(&b"l"[..])
+    );
 }
 
 #[test]
@@ -111,7 +132,10 @@ fn malformed_pax_values_are_errors_naming_the_entry() {
 
     let err = extract(target.path(), tar).unwrap_err();
 
-    assert!(err.to_string().contains("mtime") && err.to_string().contains("victim.txt"), "{err}");
+    assert!(
+        err.to_string().contains("mtime") && err.to_string().contains("victim.txt"),
+        "{err}"
+    );
     assert!(!target.path().join("victim.txt").exists());
 }
 
@@ -120,7 +144,12 @@ fn malformed_global_pax_record_is_an_error() {
     let target = tempdir().unwrap();
     // The length prefix (99) does not match the record.
     let tar = TarBuilder::new()
-        .typed("pax_global_header", tar::EntryType::XGlobalHeader, b"99 comment=x\n", 0o644)
+        .typed(
+            "pax_global_header",
+            tar::EntryType::XGlobalHeader,
+            b"99 comment=x\n",
+            0o644,
+        )
         .file("f", b"x", 0o644)
         .build();
 

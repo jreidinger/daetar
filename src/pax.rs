@@ -54,7 +54,9 @@ impl PaxRecords {
                 }
                 _ => {
                     if let Some(name) = XATTR_PREFIXES.iter().find_map(|p| key.strip_prefix(p)) {
-                        records.xattrs.insert(name.to_string(), extension.value_bytes().to_vec());
+                        records
+                            .xattrs
+                            .insert(name.to_string(), extension.value_bytes().to_vec());
                     }
                 }
             }
@@ -73,7 +75,11 @@ impl PaxRecords {
 
     /// Final attributes of an entry: `local` records beat `self` (the global state), which beat
     /// the values read from the header. Returns them with the merged xattrs.
-    pub fn resolve(&self, local: PaxRecords, header: EntryAttrs) -> (EntryAttrs, HashMap<String, Vec<u8>>) {
+    pub fn resolve(
+        &self,
+        local: PaxRecords,
+        header: EntryAttrs,
+    ) -> (EntryAttrs, HashMap<String, Vec<u8>>) {
         let attrs = EntryAttrs {
             uid: local.uid.or(self.uid).unwrap_or(header.uid),
             gid: local.gid.or(self.gid).unwrap_or(header.gid),
@@ -100,7 +106,12 @@ mod tests {
     use super::*;
 
     fn header() -> EntryAttrs {
-        EntryAttrs { uid: 1, gid: 2, mode: 0o644, mtime: Timestamp::from_secs(100) }
+        EntryAttrs {
+            uid: 1,
+            gid: 2,
+            mode: 0o644,
+            mtime: Timestamp::from_secs(100),
+        }
     }
 
     fn rec(uid: Option<u64>, mtime: Option<i64>, xattr: Option<(&str, &str)>) -> PaxRecords {
@@ -108,7 +119,10 @@ mod tests {
             uid,
             gid: None,
             mtime: mtime.map(Timestamp::from_secs),
-            xattrs: xattr.map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).into_iter().collect(),
+            xattrs: xattr
+                .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+                .into_iter()
+                .collect(),
         }
     }
 

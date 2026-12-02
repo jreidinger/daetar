@@ -37,8 +37,14 @@ impl Timestamp {
 
         Some(match (negative, nsec) {
             (false, _) => Self { sec: secs, nsec },
-            (true, 0) => Self { sec: -secs, nsec: 0 },
-            (true, _) => Self { sec: -secs - 1, nsec: 1_000_000_000 - nsec },
+            (true, 0) => Self {
+                sec: -secs,
+                nsec: 0,
+            },
+            (true, _) => Self {
+                sec: -secs - 1,
+                nsec: 1_000_000_000 - nsec,
+            },
         })
     }
 
@@ -63,8 +69,14 @@ mod tests {
     #[test]
     fn parses_pax_times() {
         assert_eq!(Timestamp::parse_pax("1700000000"), ts(1_700_000_000, 0));
-        assert_eq!(Timestamp::parse_pax("1700000000.5"), ts(1_700_000_000, 500_000_000));
-        assert_eq!(Timestamp::parse_pax("1700000000.123456789"), ts(1_700_000_000, 123_456_789));
+        assert_eq!(
+            Timestamp::parse_pax("1700000000.5"),
+            ts(1_700_000_000, 500_000_000)
+        );
+        assert_eq!(
+            Timestamp::parse_pax("1700000000.123456789"),
+            ts(1_700_000_000, 123_456_789)
+        );
         // Precision beyond nanoseconds is truncated, not rounded.
         assert_eq!(Timestamp::parse_pax("1.1234567899"), ts(1, 123_456_789));
         assert_eq!(Timestamp::parse_pax("0.000000001"), ts(0, 1));
@@ -80,7 +92,18 @@ mod tests {
 
     #[test]
     fn malformed_values_are_rejected() {
-        for bad in ["", "-", ".", "abc", "1.2x", "1e9", " 1", "1.-2", "--1", "99999999999999999999"] {
+        for bad in [
+            "",
+            "-",
+            ".",
+            "abc",
+            "1.2x",
+            "1e9",
+            " 1",
+            "1.-2",
+            "--1",
+            "99999999999999999999",
+        ] {
             assert_eq!(Timestamp::parse_pax(bad), None, "{bad:?}");
         }
     }
@@ -88,9 +111,19 @@ mod tests {
     #[test]
     fn converts_to_system_time() {
         let t = Timestamp { sec: 10, nsec: 500 }.to_system_time();
-        assert_eq!(t.duration_since(SystemTime::UNIX_EPOCH).unwrap(), Duration::new(10, 500));
+        assert_eq!(
+            t.duration_since(SystemTime::UNIX_EPOCH).unwrap(),
+            Duration::new(10, 500)
+        );
         // -1.5 s is 1.5 s before the epoch.
-        let t = Timestamp { sec: -2, nsec: 500_000_000 }.to_system_time();
-        assert_eq!(SystemTime::UNIX_EPOCH.duration_since(t).unwrap(), Duration::from_millis(1500));
+        let t = Timestamp {
+            sec: -2,
+            nsec: 500_000_000,
+        }
+        .to_system_time();
+        assert_eq!(
+            SystemTime::UNIX_EPOCH.duration_since(t).unwrap(),
+            Duration::from_millis(1500)
+        );
     }
 }

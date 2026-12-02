@@ -18,7 +18,10 @@ pub struct TarBuilder {
 
 impl TarBuilder {
     pub fn new() -> Self {
-        Self { inner: tar::Builder::new(Vec::new()), mtime: 0 }
+        Self {
+            inner: tar::Builder::new(Vec::new()),
+            mtime: 0,
+        }
     }
 
     /// Modification time given to every entry added from now on.
@@ -34,7 +37,9 @@ impl TarBuilder {
         h.set_mode(mode);
         h.set_mtime(self.mtime);
         h.set_cksum();
-        self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
+        self.inner
+            .append_data(&mut h, path, Cursor::new(Vec::new()))
+            .unwrap();
         self
     }
 
@@ -45,7 +50,9 @@ impl TarBuilder {
         h.set_mode(mode);
         h.set_mtime(self.mtime);
         h.set_cksum();
-        self.inner.append_data(&mut h, path, Cursor::new(content.to_vec())).unwrap();
+        self.inner
+            .append_data(&mut h, path, Cursor::new(content.to_vec()))
+            .unwrap();
         self
     }
 
@@ -57,7 +64,9 @@ impl TarBuilder {
         h.set_link_name(target).unwrap();
         h.set_mtime(self.mtime);
         h.set_cksum();
-        self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
+        self.inner
+            .append_data(&mut h, path, Cursor::new(Vec::new()))
+            .unwrap();
         self
     }
 
@@ -69,12 +78,21 @@ impl TarBuilder {
         h.set_mode(mode);
         h.set_mtime(self.mtime);
         h.set_cksum();
-        self.inner.append_data(&mut h, path, Cursor::new(content.to_vec())).unwrap();
+        self.inner
+            .append_data(&mut h, path, Cursor::new(content.to_vec()))
+            .unwrap();
         self
     }
 
     /// FIFO or device entry (`major`/`minor` are ignored for FIFOs).
-    pub fn special(mut self, path: &str, kind: tar::EntryType, mode: u32, major: u32, minor: u32) -> Self {
+    pub fn special(
+        mut self,
+        path: &str,
+        kind: tar::EntryType,
+        mode: u32,
+        major: u32,
+        minor: u32,
+    ) -> Self {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(kind);
         h.set_size(0);
@@ -83,13 +101,20 @@ impl TarBuilder {
         h.set_device_minor(minor).unwrap();
         h.set_mtime(self.mtime);
         h.set_cksum();
-        self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
+        self.inner
+            .append_data(&mut h, path, Cursor::new(Vec::new()))
+            .unwrap();
         self
     }
 
     /// Global PAX header (`g`): defaults for every entry that follows.
     pub fn pax_global(self, records: &[(&str, &str)]) -> Self {
-        self.typed("pax_global_header", tar::EntryType::XGlobalHeader, &pax_body(records), 0o644)
+        self.typed(
+            "pax_global_header",
+            tar::EntryType::XGlobalHeader,
+            &pax_body(records),
+            0o644,
+        )
     }
 
     /// Local PAX header (`x`) describing only the next entry.

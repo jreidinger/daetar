@@ -36,7 +36,10 @@ impl MemoryBudget {
             Self::parse_size_str(cli_limit).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("Invalid memory limit format: '{}'. Examples: '128M', '1G', 'auto'", cli_limit),
+                    format!(
+                        "Invalid memory limit format: '{}'. Examples: '128M', '1G', 'auto'",
+                        cli_limit
+                    ),
                 )
             })?
         };
@@ -151,10 +154,22 @@ mod tests {
     #[test]
     fn test_parse_size_str() {
         assert_eq!(MemoryBudget::parse_size_str("1024"), Some(1024));
-        assert_eq!(MemoryBudget::parse_size_str("128M"), Some(128 * 1024 * 1024));
-        assert_eq!(MemoryBudget::parse_size_str("256MiB"), Some(256 * 1024 * 1024));
-        assert_eq!(MemoryBudget::parse_size_str("2G"), Some(2 * 1024 * 1024 * 1024));
-        assert_eq!(MemoryBudget::parse_size_str("1GiB"), Some(1024 * 1024 * 1024));
+        assert_eq!(
+            MemoryBudget::parse_size_str("128M"),
+            Some(128 * 1024 * 1024)
+        );
+        assert_eq!(
+            MemoryBudget::parse_size_str("256MiB"),
+            Some(256 * 1024 * 1024)
+        );
+        assert_eq!(
+            MemoryBudget::parse_size_str("2G"),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            MemoryBudget::parse_size_str("1GiB"),
+            Some(1024 * 1024 * 1024)
+        );
         assert_eq!(MemoryBudget::parse_size_str("invalid"), None);
     }
 

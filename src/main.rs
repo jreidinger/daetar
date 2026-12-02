@@ -81,22 +81,37 @@ fn main() -> ExitCode {
                     budget.chunk_count,
                 );
 
-                let cpus = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
+                let cpus = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(4);
                 let parallel_workers = cli.workers.unwrap_or_else(|| (cpus / 2).clamp(2, 16));
                 let rotary_workers = if mount_table.has_rotational_mount() {
                     cli.workers.unwrap_or(2)
                 } else {
                     0
                 };
-                let workers_desc = format!("{} Parallel, {} Rotary", parallel_workers, rotary_workers);
+                let workers_desc =
+                    format!("{} Parallel, {} Rotary", parallel_workers, rotary_workers);
 
                 let mounts_desc = if mount_table.entries.is_empty() {
-                    format!("1 ({} [{}, {:?}])", cli.target.display(), mount_table.default_entry.fstype, mount_table.default_entry.io_profile)
+                    format!(
+                        "1 ({} [{}, {:?}])",
+                        cli.target.display(),
+                        mount_table.default_entry.fstype,
+                        mount_table.default_entry.io_profile
+                    )
                 } else {
                     let summary: Vec<String> = mount_table
                         .entries
                         .iter()
-                        .map(|e| format!("{}: [{}, {:?}]", e.mount_point.display(), e.fstype, e.io_profile))
+                        .map(|e| {
+                            format!(
+                                "{}: [{}, {:?}]",
+                                e.mount_point.display(),
+                                e.fstype,
+                                e.io_profile
+                            )
+                        })
                         .collect();
                     format!("{} ({})", mount_table.entries.len(), summary.join(", "))
                 };

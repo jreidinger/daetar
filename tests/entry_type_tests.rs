@@ -11,13 +11,20 @@ use tempfile::tempdir;
 #[test]
 fn fifo_is_created_as_a_fifo() {
     let target = tempdir().unwrap();
-    let tar = TarBuilder::new().special("run/pipe", EntryType::Fifo, 0o600, 0, 0).build();
+    let tar = TarBuilder::new()
+        .special("run/pipe", EntryType::Fifo, 0o600, 0, 0)
+        .build();
 
     let stats = extract(target.path(), tar).unwrap();
 
-    let ft = std::fs::symlink_metadata(target.path().join("run/pipe")).unwrap().file_type();
+    let ft = std::fs::symlink_metadata(target.path().join("run/pipe"))
+        .unwrap()
+        .file_type();
     assert!(ft.is_fifo(), "FIFO entry must not become a regular file");
-    assert_eq!((stats.special_nodes_count, stats.special_nodes_failed), (1, 0));
+    assert_eq!(
+        (stats.special_nodes_count, stats.special_nodes_failed),
+        (1, 0)
+    );
 }
 
 #[test]
@@ -31,11 +38,16 @@ fn device_node_failure_warns_and_extraction_continues() {
 
     let stats = extract(target.path(), tar).expect("device failures must not abort extraction");
 
-    assert_eq!(std::fs::read(target.path().join("after.txt")).unwrap(), b"still extracted");
+    assert_eq!(
+        std::fs::read(target.path().join("after.txt")).unwrap(),
+        b"still extracted"
+    );
     assert_eq!(stats.special_nodes_count, 2);
     if nix::unistd::geteuid().is_root() {
         assert_eq!(stats.special_nodes_failed, 0);
-        let ft = std::fs::symlink_metadata(target.path().join("dev/null")).unwrap().file_type();
+        let ft = std::fs::symlink_metadata(target.path().join("dev/null"))
+            .unwrap()
+            .file_type();
         assert!(ft.is_char_device());
     } else {
         assert_eq!(stats.special_nodes_failed, 2);
@@ -48,14 +60,25 @@ fn device_node_failure_warns_and_extraction_continues() {
 fn continuous_and_unknown_typeflags_are_regular_files() {
     let target = tempdir().unwrap();
     let tar = TarBuilder::new()
-        .typed("contiguous", EntryType::Continuous, b"contiguous data", 0o644)
+        .typed(
+            "contiguous",
+            EntryType::Continuous,
+            b"contiguous data",
+            0o644,
+        )
         .typed("mystery", EntryType::new(b'Z'), b"unknown type data", 0o600)
         .build();
 
     extract(target.path(), tar).unwrap();
 
-    assert_eq!(std::fs::read(target.path().join("contiguous")).unwrap(), b"contiguous data");
-    assert_eq!(std::fs::read(target.path().join("mystery")).unwrap(), b"unknown type data");
+    assert_eq!(
+        std::fs::read(target.path().join("contiguous")).unwrap(),
+        b"contiguous data"
+    );
+    assert_eq!(
+        std::fs::read(target.path().join("mystery")).unwrap(),
+        b"unknown type data"
+    );
 }
 
 #[test]
@@ -69,7 +92,10 @@ fn pax_global_header_is_not_extracted_as_a_file() {
     extract(target.path(), tar).unwrap();
 
     assert!(!target.path().join("pax_global_header").exists());
-    assert_eq!(std::fs::read(target.path().join("real.txt")).unwrap(), b"data");
+    assert_eq!(
+        std::fs::read(target.path().join("real.txt")).unwrap(),
+        b"data"
+    );
 }
 
 #[test]
@@ -84,7 +110,10 @@ fn volume_label_creates_no_file() {
     extract(target.path(), tar).unwrap();
 
     assert!(!target.path().join("backup-label").exists());
-    assert_eq!(std::fs::read(target.path().join("real.txt")).unwrap(), b"data");
+    assert_eq!(
+        std::fs::read(target.path().join("real.txt")).unwrap(),
+        b"data"
+    );
 }
 
 #[test]
@@ -99,7 +128,10 @@ fn gnu_dumpdir_is_a_directory() {
     extract(target.path(), tar).unwrap();
 
     assert!(target.path().join("var").is_dir());
-    assert_eq!(std::fs::read(target.path().join("var/file1")).unwrap(), b"x");
+    assert_eq!(
+        std::fs::read(target.path().join("var/file1")).unwrap(),
+        b"x"
+    );
     // The listing must not leak out as a file or entry.
     assert!(!target.path().join("var/file2").exists());
 }
@@ -117,8 +149,18 @@ fn symlink_keeps_its_own_mtime_and_leaves_target_alone() {
 
     extract(target.path(), tar).unwrap();
 
-    assert_eq!(std::fs::symlink_metadata(target.path().join("link")).unwrap().mtime(), 1_700_000_000);
-    assert_eq!(std::fs::metadata(target.path().join("data.txt")).unwrap().mtime(), 1_000_000_000);
+    assert_eq!(
+        std::fs::symlink_metadata(target.path().join("link"))
+            .unwrap()
+            .mtime(),
+        1_700_000_000
+    );
+    assert_eq!(
+        std::fs::metadata(target.path().join("data.txt"))
+            .unwrap()
+            .mtime(),
+        1_000_000_000
+    );
 }
 
 #[test]
@@ -156,13 +198,21 @@ fn hard_links_are_not_counted_as_symlinks() {
             h.set_link_name(l).unwrap();
         }
         h.set_cksum();
-        builder.append_data(&mut h, name, Cursor::new(data.to_vec())).unwrap();
+        builder
+            .append_data(&mut h, name, Cursor::new(data.to_vec()))
+            .unwrap();
     }
 
     let stats = extract(target.path(), builder.into_inner().unwrap()).unwrap();
 
     assert_eq!(stats.symlinks_count, 1);
-    assert_eq!(stats.ops.hard_links_created.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(
+        stats
+            .ops
+            .hard_links_created
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
 }
 
 #[test]
@@ -183,6 +233,12 @@ fn blank_header_numbers_are_zero_but_garbage_is_rejected() {
 
     let garbage = tempdir().unwrap();
     let err = extract(garbage.path(), patched(108..116, b'z')).unwrap_err();
-    assert!(err.to_string().contains("uid") && err.to_string().contains("f.txt"), "{err}");
-    assert!(!garbage.path().join("f.txt").exists(), "nothing may be created from a corrupt header");
+    assert!(
+        err.to_string().contains("uid") && err.to_string().contains("f.txt"),
+        "{err}"
+    );
+    assert!(
+        !garbage.path().join("f.txt").exists(),
+        "nothing may be created from a corrupt header"
+    );
 }

@@ -11,7 +11,11 @@ impl std::fmt::Display for SecurityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SecurityError::PathTraversal(p) => {
-                write!(f, "Tar Slip detected: archive path '{:?}' attempts to escape target root", p)
+                write!(
+                    f,
+                    "Tar Slip detected: archive path '{:?}' attempts to escape target root",
+                    p
+                )
             }
             SecurityError::InvalidPath(msg) => write!(f, "Invalid archive path: {}", msg),
             SecurityError::SymlinkJailBreach { link, target } => {
@@ -29,7 +33,10 @@ impl std::error::Error for SecurityError {}
 
 /// Sanitizes an archive entry path against Tar Slip attacks, returning an absolute destination path
 /// guaranteed to reside strictly within `target_root`.
-pub fn sanitize_archive_path(target_root: &Path, entry_path: &Path) -> Result<PathBuf, SecurityError> {
+pub fn sanitize_archive_path(
+    target_root: &Path,
+    entry_path: &Path,
+) -> Result<PathBuf, SecurityError> {
     let mut normalized_components = Vec::new();
 
     for component in entry_path.components() {

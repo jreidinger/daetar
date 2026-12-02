@@ -154,7 +154,8 @@ impl ExtractionStats {
         if self.stream_duration > Duration::ZERO {
             let stream_secs = self.stream_duration.as_secs_f64();
             let stall_pct = (self.backpressure_stall_duration.as_secs_f64() / stream_secs) * 100.0;
-            let starve_pct = (self.upstream_starvation_duration.as_secs_f64() / stream_secs) * 100.0;
+            let starve_pct =
+                (self.upstream_starvation_duration.as_secs_f64() / stream_secs) * 100.0;
 
             eprintln!("\nPipeline Diagnostics:");
             eprintln!(

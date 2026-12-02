@@ -9,12 +9,12 @@ use crate::buffer_pool::{Chunk, ChunkPool};
 use crate::cli::Cli;
 use crate::fast_path::FastPathStreamer;
 use crate::header::{read_attrs, EntryAttrs};
-use crate::pax::PaxRecords;
 use crate::memory::MemoryBudget;
 use crate::metadata::{
-    apply_deferred_directory_metadata, apply_nofollow_metadata, DirMetadata,
-    FileMetadata, NodeMetadata, PermissionPolicy,
+    apply_deferred_directory_metadata, apply_nofollow_metadata, DirMetadata, FileMetadata,
+    NodeMetadata, PermissionPolicy,
 };
+use crate::pax::PaxRecords;
 use crate::profiler::{MountIoProfile, MountTable};
 use crate::rootfs::{NodeKind, RootDir};
 use crate::security::sanitize_archive_path;
@@ -126,7 +126,8 @@ impl<'a> Extractor<'a> {
         };
 
         // 4. Initialize Fast-Path Streamer for large files
-        let mut fast_path = FastPathStreamer::new(std::sync::Arc::clone(&root), self.budget.big_buffer_size);
+        let mut fast_path =
+            FastPathStreamer::new(std::sync::Arc::clone(&root), self.budget.big_buffer_size);
 
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries()?;
@@ -155,7 +156,10 @@ impl<'a> Extractor<'a> {
 
             // A global PAX header changes the defaults for every entry that follows.
             if entry_type.is_pax_global_extensions() {
-                let records = PaxRecords::from_entry(&mut entry, std::path::Path::new("<global PAX header>"))?;
+                let records = PaxRecords::from_entry(
+                    &mut entry,
+                    std::path::Path::new("<global PAX header>"),
+                )?;
                 global_pax.merge_global(records);
                 continue;
             }
@@ -176,7 +180,15 @@ impl<'a> Extractor<'a> {
             // Header fields, overridden by global then local PAX records (GNU tar precedence).
             let header_attrs = read_attrs(entry.header(), &raw_path)?;
             let local_pax = PaxRecords::from_entry(&mut entry, &raw_path)?;
-            let (EntryAttrs { uid, gid, mode, mtime }, xattrs) = global_pax.resolve(local_pax, header_attrs);
+            let (
+                EntryAttrs {
+                    uid,
+                    gid,
+                    mode,
+                    mtime,
+                },
+                xattrs,
+            ) = global_pax.resolve(local_pax, header_attrs);
             let dest_path = sanitize_archive_path(&self.cli.target, &raw_path).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
             })?;
@@ -223,15 +235,22 @@ impl<'a> Extractor<'a> {
                         mtime,
                     )?;
                     if created {
-                        let meta = NodeMetadata { uid, gid, mode: None, mtime, policy };
+                        let meta = NodeMetadata {
+                            uid,
+                            gid,
+                            mode: None,
+                            mtime,
+                            policy,
+                        };
                         apply_nofollow_metadata(&root, &dest_path, &meta)?;
                     }
                 }
             } else if entry_type.is_hard_link() {
                 if let Some(target) = entry.link_name()? {
-                    let target_path = sanitize_archive_path(&self.cli.target, &target).map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
-                    })?;
+                    let target_path =
+                        sanitize_archive_path(&self.cli.target, &target).map_err(|e| {
+                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+                        })?;
                     self.deferred_hard_links.push((dest_path, target_path));
                 }
             } else if let Some(kind) = special_node_kind(entry_type) {
@@ -241,12 +260,23 @@ impl<'a> Extractor<'a> {
                 // Like GNU tar, report and carry on: unprivileged runs cannot create devices.
                 match root.mknod(&dest_path, kind, mode, major, minor) {
                     Ok(()) => {
-                        let meta = NodeMetadata { uid, gid, mode: Some(mode), mtime, policy };
+                        let meta = NodeMetadata {
+                            uid,
+                            gid,
+                            mode: Some(mode),
+                            mtime,
+                            policy,
+                        };
                         apply_nofollow_metadata(&root, &dest_path, &meta)?;
                     }
                     Err(e) => {
                         self.stats.special_nodes_failed += 1;
-                        eprintln!("daetar: warning: cannot create {} '{}': {}", kind, dest_path.display(), e);
+                        eprintln!(
+                            "daetar: warning: cannot create {} '{}': {}",
+                            kind,
+                            dest_path.display(),
+                            e
+                        );
                     }
                 }
             } else {
@@ -296,8 +326,14 @@ impl<'a> Extractor<'a> {
                     // Large File Fast-Path: Double-buffered streaming + fallocate
                     self.stats.large_files_count += 1;
                     self.stats.large_files_bytes += size;
-                    self.stats.ops.files_created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.stats.ops.write_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.stats
+                        .ops
+                        .files_created
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.stats
+                        .ops
+                        .write_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                     let big_file_tx = match target_mount.io_profile {
                         MountIoProfile::Sequential => {
@@ -385,7 +421,10 @@ impl<'a> Extractor<'a> {
         // Phase 2.5 Finalization: Resolve deferred hard links (now that all regular files are committed to disk)
         for (link_path, target_path) in self.deferred_hard_links {
             root.hard_link(&target_path, &link_path)?;
-            self.stats.ops.hard_links_created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stats
+                .ops
+                .hard_links_created
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         // Phase 3 Finalization: Resolve deferred FAT symlinks

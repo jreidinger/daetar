@@ -18,8 +18,13 @@ fn unescape_mountinfo(field: &str) -> OsString {
     let mut i = 0;
     while i < bytes.len() {
         let octal = |b: u8| (b'0'..=b'7').contains(&b);
-        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1..=i + 3].iter().all(|&b| octal(b)) {
-            let value = (bytes[i + 1] - b'0') as u32 * 64 + (bytes[i + 2] - b'0') as u32 * 8 + (bytes[i + 3] - b'0') as u32;
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..=i + 3].iter().all(|&b| octal(b))
+        {
+            let value = (bytes[i + 1] - b'0') as u32 * 64
+                + (bytes[i + 2] - b'0') as u32 * 8
+                + (bytes[i + 3] - b'0') as u32;
             if let Ok(byte) = u8::try_from(value) {
                 out.push(byte);
                 i += 4;
@@ -99,7 +104,8 @@ impl MountEntry {
             major_minor,
             supports_symlinks: MountTable::check_symlink_support(fstype),
             supports_ownership: MountTable::check_ownership_support(fstype),
-            supports_fallocate: MountTable::check_fallocate_support(fstype) && profile != MountIoProfile::Sequential,
+            supports_fallocate: MountTable::check_fallocate_support(fstype)
+                && profile != MountIoProfile::Sequential,
             io_profile: profile,
         }
     }
@@ -134,18 +140,31 @@ impl MountTable {
 
         let lines = Self::mountinfo_lines(&std::fs::read(mountinfo_path)?);
 
-        Ok(Self::parse_mountinfo_lines(&lines, target_root, cli_profile))
+        Ok(Self::parse_mountinfo_lines(
+            &lines,
+            target_root,
+            cli_profile,
+        ))
     }
 
     /// Splits raw mountinfo bytes into lines. A mount whose path is not valid UTF-8 must not make
     /// discovery fail, so such lines are decoded lossily (that mount then simply never matches).
     fn mountinfo_lines(bytes: &[u8]) -> Vec<String> {
-        String::from_utf8_lossy(bytes).lines().map(str::to_owned).collect()
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Parses lines from `/proc/self/mountinfo`
-    pub fn parse_mountinfo_lines(lines: &[String], target_root: &Path, cli_profile: IoProfileMode) -> Self {
-        let canonical_target = target_root.canonicalize().unwrap_or_else(|_| target_root.to_path_buf());
+    pub fn parse_mountinfo_lines(
+        lines: &[String],
+        target_root: &Path,
+        cli_profile: IoProfileMode,
+    ) -> Self {
+        let canonical_target = target_root
+            .canonicalize()
+            .unwrap_or_else(|_| target_root.to_path_buf());
         let mut entries = Vec::new();
 
         for line in lines {
@@ -202,7 +221,11 @@ impl MountTable {
             || self.default_entry.io_profile == MountIoProfile::Sequential
     }
 
-    fn parse_line(line: &str, target_root: &Path, cli_profile: IoProfileMode) -> Option<MountEntry> {
+    fn parse_line(
+        line: &str,
+        target_root: &Path,
+        cli_profile: IoProfileMode,
+    ) -> Option<MountEntry> {
         // Format: ID, ParentID, Major:Minor, Root, MountPoint, MountOptions, [Optional tags] - FsType, MountSource, SuperOptions
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 7 {
@@ -236,7 +259,9 @@ impl MountTable {
             IoProfileMode::Auto => {
                 if Self::is_network_fs(&fstype) {
                     MountIoProfile::Sequential
-                } else if let Some(rotational) = Self::detect_rotational(major_minor.0, major_minor.1) {
+                } else if let Some(rotational) =
+                    Self::detect_rotational(major_minor.0, major_minor.1)
+                {
                     if rotational {
                         MountIoProfile::Sequential
                     } else {
@@ -289,10 +314,7 @@ impl MountTable {
         // Exclude btrfs: on btrfs (especially with compression), fallocate forces uncompressed
         // extent allocation and synchronous extent tree metadata commits, destroying sequential write throughput.
         // xfs, ext4, f2fs, and tmpfs handle fallocate efficiently with delayed allocation.
-        matches!(
-            fstype,
-            "xfs" | "ext4" | "ext3" | "ext2" | "f2fs" | "tmpfs"
-        )
+        matches!(fstype, "xfs" | "ext4" | "ext3" | "ext2" | "f2fs" | "tmpfs")
     }
 
     pub fn is_network_fs(fstype: &str) -> bool {
@@ -408,36 +430,37 @@ mod tests {
         for fs in ["ext4", "xfs", "btrfs", "tmpfs", "f2fs"] {
             assert!(MountTable::check_ownership_support(fs), "{fs}");
         }
-        for fs in ["vfat", "msdos", "exfat", "iso9660", "udf", "nfs", "nfs4", "cifs"] {
+        for fs in [
+            "vfat", "msdos", "exfat", "iso9660", "udf", "nfs", "nfs4", "cifs",
+        ] {
             assert!(!MountTable::check_ownership_support(fs), "{fs}");
         }
     }
 
     #[test]
     fn test_io_profile_cli_override() {
-        let mock_lines = vec![
-            "21 1 8:0 / /mnt/target rw,relatime - ext4 /dev/sda rw".to_string(),
-        ];
+        let mock_lines = vec!["21 1 8:0 / /mnt/target rw,relatime - ext4 /dev/sda rw".to_string()];
 
         let target = Path::new("/mnt/target");
 
         // Force Parallel
-        let table_par = MountTable::parse_mountinfo_lines(&mock_lines, target, IoProfileMode::Parallel);
+        let table_par =
+            MountTable::parse_mountinfo_lines(&mock_lines, target, IoProfileMode::Parallel);
         assert_eq!(table_par.entries[0].io_profile, MountIoProfile::Parallel);
 
         // Force Sequential
-        let table_seq = MountTable::parse_mountinfo_lines(&mock_lines, target, IoProfileMode::Sequential);
+        let table_seq =
+            MountTable::parse_mountinfo_lines(&mock_lines, target, IoProfileMode::Sequential);
         assert_eq!(table_seq.entries[0].io_profile, MountIoProfile::Sequential);
     }
 
     #[test]
     fn test_parent_mount_discovery_for_subdirectory_target() {
-        let mock_lines = vec![
-            "20 1 8:0 / /data-fast rw,relatime - ext4 /dev/sda rw".to_string(),
-        ];
+        let mock_lines = vec!["20 1 8:0 / /data-fast rw,relatime - ext4 /dev/sda rw".to_string()];
 
         let target = Path::new("/data-fast/jreidinger/test_container/tmp");
-        let table = MountTable::parse_mountinfo_lines(&mock_lines, target, IoProfileMode::Sequential);
+        let table =
+            MountTable::parse_mountinfo_lines(&mock_lines, target, IoProfileMode::Sequential);
 
         assert_eq!(table.entries.len(), 1);
         assert_eq!(table.entries[0].mount_point, PathBuf::from("/data-fast"));
@@ -454,7 +477,7 @@ mod tests {
     fn test_split_dev_handles_large_minors_and_majors() {
         use rustix::fs::makedev;
         assert_eq!(split_dev(makedev(259, 2)), (259, 2)); // nvme
-        // Loop devices above loop255 and big-major devices broke the old `>> 8` / `& 0xff` split.
+                                                          // Loop devices above loop255 and big-major devices broke the old `>> 8` / `& 0xff` split.
         assert_eq!(split_dev(makedev(7, 300)), (7, 300));
         assert_eq!(split_dev(makedev(5000, 70000)), (5000, 70000));
     }
@@ -483,7 +506,10 @@ mod tests {
         let table = MountTable::parse_mountinfo_lines(&lines, target, IoProfileMode::Parallel);
 
         assert_eq!(table.entries.len(), 2);
-        assert_eq!(table.default_entry.mount_point, PathBuf::from("/mnt/my target"));
+        assert_eq!(
+            table.default_entry.mount_point,
+            PathBuf::from("/mnt/my target")
+        );
         let boot = table.route(Path::new("/mnt/my target/boot dir/vmlinuz"));
         assert_eq!(boot.fstype, "vfat");
         assert!(!boot.supports_symlinks);
@@ -498,7 +524,11 @@ mod tests {
         let lines = MountTable::mountinfo_lines(&raw);
         assert_eq!(lines.len(), 3);
 
-        let table = MountTable::parse_mountinfo_lines(&lines, Path::new("/mnt/target"), IoProfileMode::Parallel);
+        let table = MountTable::parse_mountinfo_lines(
+            &lines,
+            Path::new("/mnt/target"),
+            IoProfileMode::Parallel,
+        );
         assert_eq!(table.route(Path::new("/mnt/target/ok/f")).fstype, "xfs");
         assert_eq!(table.route(Path::new("/mnt/target/other")).fstype, "ext4");
     }
@@ -520,8 +550,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entry = MountEntry::default_for_path(dir.path(), IoProfileMode::Parallel);
         assert_ne!(entry.fstype, "detected");
-        assert_eq!(entry.supports_symlinks, MountTable::check_symlink_support(&entry.fstype));
-        assert_eq!(entry.supports_ownership, MountTable::check_ownership_support(&entry.fstype));
-        assert_eq!(entry.supports_fallocate, MountTable::check_fallocate_support(&entry.fstype));
+        assert_eq!(
+            entry.supports_symlinks,
+            MountTable::check_symlink_support(&entry.fstype)
+        );
+        assert_eq!(
+            entry.supports_ownership,
+            MountTable::check_ownership_support(&entry.fstype)
+        );
+        assert_eq!(
+            entry.supports_fallocate,
+            MountTable::check_fallocate_support(&entry.fstype)
+        );
     }
 }

@@ -42,7 +42,10 @@ impl ChunkPool {
     /// # Panics
     /// If `chunk_count` is zero or exceeds 65536, or `chunk_size` is zero.
     pub fn new(chunk_count: usize, chunk_size: usize) -> Arc<Self> {
-        assert!(chunk_count > 0 && chunk_count <= MAX_CHUNKS, "chunk_count must be in 1..=65536");
+        assert!(
+            chunk_count > 0 && chunk_count <= MAX_CHUNKS,
+            "chunk_count must be in 1..=65536"
+        );
         assert!(chunk_size > 0, "chunk_size must be non-zero");
 
         let slab_len = chunk_count
@@ -53,7 +56,9 @@ impl ChunkPool {
 
         let (free_sender, free_receiver) = bounded(chunk_count);
         for id in 0..chunk_count {
-            free_sender.send(id as u16).expect("receiver is alive and capacity is sufficient");
+            free_sender
+                .send(id as u16)
+                .expect("receiver is alive and capacity is sufficient");
         }
 
         Arc::new(Self {
@@ -77,7 +82,11 @@ impl ChunkPool {
             .recv()
             .expect("free list cannot disconnect while the pool is alive");
         self.active_checkouts.fetch_add(1, Ordering::Relaxed);
-        Chunk { pool: Arc::clone(self), id, len: 0 }
+        Chunk {
+            pool: Arc::clone(self),
+            id,
+            len: 0,
+        }
     }
 
     pub fn chunk_count(&self) -> usize {
@@ -114,7 +123,10 @@ impl Drop for ChunkPool {
         // SAFETY: `base`/`slab_len` describe the boxed slice leaked in `new`, and no `Chunk`
         // can outlive the pool because each holds an `Arc<ChunkPool>`.
         unsafe {
-            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.base.as_ptr(), self.slab_len)));
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                self.base.as_ptr(),
+                self.slab_len,
+            )));
         }
     }
 }
@@ -141,7 +153,9 @@ impl Chunk {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: this `Chunk` is the sole owner of the id, so no other reference to these bytes
         // exists, and `&mut self` makes this the only live borrow through it.
-        unsafe { std::slice::from_raw_parts_mut(self.pool.chunk_ptr(self.id), self.pool.chunk_size) }
+        unsafe {
+            std::slice::from_raw_parts_mut(self.pool.chunk_ptr(self.id), self.pool.chunk_size)
+        }
     }
 
     /// Declares how many leading bytes hold valid data.
@@ -176,7 +190,10 @@ impl Drop for Chunk {
 
 impl fmt::Debug for Chunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Chunk").field("id", &self.id).field("len", &self.len).finish()
+        f.debug_struct("Chunk")
+            .field("id", &self.id)
+            .field("len", &self.len)
+            .finish()
     }
 }
 
@@ -225,7 +242,10 @@ mod tests {
             c.set_len(32);
         }
         for (i, c) in chunks.iter().enumerate() {
-            assert!(c.as_slice().iter().all(|&b| b == i as u8), "chunk {i} was overwritten");
+            assert!(
+                c.as_slice().iter().all(|&b| b == i as u8),
+                "chunk {i} was overwritten"
+            );
         }
     }
 
@@ -241,7 +261,10 @@ mod tests {
         });
 
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!waiter.is_finished(), "checkout should block while the pool is exhausted");
+        assert!(
+            !waiter.is_finished(),
+            "checkout should block while the pool is exhausted"
+        );
         drop(held);
         assert_eq!(waiter.join().unwrap(), 0);
     }

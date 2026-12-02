@@ -156,6 +156,9 @@ mod tests {
         }
 
         assert!(target_file.is_file());
-        assert_eq!(std::fs::metadata(&target_file).unwrap().len(), payload.len() as u64);
+        assert_eq!(
+            std::fs::metadata(&target_file).unwrap().len(),
+            payload.len() as u64
+        );
     }
 }

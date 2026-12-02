@@ -29,7 +29,9 @@ fn create_file_cached(
 ) -> std::io::Result<(File, bool)> {
     let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
     let parent = dest.parent().ok_or_else(|| invalid("path has no parent"))?;
-    let name = dest.file_name().ok_or_else(|| invalid("path has no file name"))?;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| invalid("path has no file name"))?;
 
     if cache.as_ref().map(|c| c.path.as_path()) != Some(parent) {
         *cache = Some(ParentDirCache {
@@ -43,7 +45,10 @@ fn create_file_cached(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let dir = root.ensure_parent(dest)?;
             let created = root.create_file(&dir, name, mode);
-            *cache = Some(ParentDirCache { path: parent.to_path_buf(), dir });
+            *cache = Some(ParentDirCache {
+                path: parent.to_path_buf(),
+                dir,
+            });
             created
         }
         other => other,
@@ -77,7 +82,9 @@ impl WorkerRing {
     /// Creates a ring of `depth` entries; without kernel support the ring is simply absent and
     /// writes use plain `writev`.
     pub fn try_new(depth: u32) -> Self {
-        Self { ring: io_uring::IoUring::new(depth).ok() }
+        Self {
+            ring: io_uring::IoUring::new(depth).ok(),
+        }
     }
 
     /// A ring-less instance that always uses plain `writev`.
@@ -99,7 +106,10 @@ impl WorkerRing {
         // Must stay alive until the kernel is done with the request, i.e. past `Broken` handling.
         let mut iovecs: Vec<libc::iovec> = slices
             .iter()
-            .map(|s| libc::iovec { iov_base: s.as_ptr() as *mut libc::c_void, iov_len: s.len() })
+            .map(|s| libc::iovec {
+                iov_base: s.as_ptr() as *mut libc::c_void,
+                iov_len: s.len(),
+            })
             .collect();
 
         if let Some(ring) = self.ring.as_mut() {
@@ -180,7 +190,9 @@ impl WorkerRing {
             n => {
                 let err = std::io::Error::from_raw_os_error(-n);
                 match err.kind() {
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => RingOutcome::Fallback,
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => {
+                        RingOutcome::Fallback
+                    }
                     _ => RingOutcome::Failed(err),
                 }
             }
@@ -243,11 +255,18 @@ impl WorkerPool {
                         } => {
                             let mode_bits = metadata.mode & 0o7777;
 
-                            let mut file = match create_file_cached(&root, &mut dir_cache, &dest_path, mode_bits) {
+                            let mut file = match create_file_cached(
+                                &root,
+                                &mut dir_cache,
+                                &dest_path,
+                                mode_bits,
+                            ) {
                                 Ok((f, retried)) => {
                                     op_counters.files_created.fetch_add(1, Ordering::Relaxed);
                                     if retried {
-                                        op_counters.files_create_retried.fetch_add(1, Ordering::Relaxed);
+                                        op_counters
+                                            .files_create_retried
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                     f
                                 }
@@ -276,8 +295,11 @@ impl WorkerPool {
                                 }
                                 TaskPayload::Multi(chunks) => {
                                     op_counters.write_calls.fetch_add(1, Ordering::Relaxed);
-                                    let slices: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
-                                    worker_ring.write_vectored(&mut file, &slices).and_then(|_| file.flush())
+                                    let slices: Vec<&[u8]> =
+                                        chunks.iter().map(|c| c.as_slice()).collect();
+                                    worker_ring
+                                        .write_vectored(&mut file, &slices)
+                                        .and_then(|_| file.flush())
                                 }
                             };
 
@@ -297,7 +319,9 @@ impl WorkerPool {
                             // Return the chunks to the pool before the (slower) metadata syscalls.
                             drop(payload);
 
-                            if let Err(e) = apply_file_metadata(&file, &metadata, Some(&op_counters)) {
+                            if let Err(e) =
+                                apply_file_metadata(&file, &metadata, Some(&op_counters))
+                            {
                                 let err = std::io::Error::new(
                                     e.kind(),
                                     format!("Failed to apply metadata on '{:?}': {}", dest_path, e),
@@ -313,7 +337,9 @@ impl WorkerPool {
                             drop(file);
                         }
                         ExtractTask::FinalizeBigFile { file, metadata } => {
-                            if let Err(e) = apply_file_metadata(&file, &metadata, Some(&op_counters)) {
+                            if let Err(e) =
+                                apply_file_metadata(&file, &metadata, Some(&op_counters))
+                            {
                                 let err = std::io::Error::new(
                                     e.kind(),
                                     format!("Failed to apply metadata on big file: {}", e),
@@ -390,10 +416,10 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::timestamp::Timestamp;
     use crate::buffer_pool::ChunkPool;
     use crate::metadata::FileMetadata;
     use crate::task::TaskPayload;
+    use crate::timestamp::Timestamp;
     use std::collections::HashMap;
     use std::io::Read;
     use tempfile::tempdir;
@@ -435,7 +461,9 @@ mod tests {
 
     /// Distinct slices of uneven sizes, so a dropped, duplicated or reordered one is detected.
     fn sample_slices() -> Vec<Vec<u8>> {
-        (0..5u8).map(|i| vec![i + 1; 1000 + 4096 * i as usize]).collect()
+        (0..5u8)
+            .map(|i| vec![i + 1; 1000 + 4096 * i as usize])
+            .collect()
     }
 
     fn check_write(ring: &mut WorkerRing) {
@@ -449,7 +477,10 @@ mod tests {
         drop(file);
 
         let mut written = Vec::new();
-        File::open(&path).unwrap().read_to_end(&mut written).unwrap();
+        File::open(&path)
+            .unwrap()
+            .read_to_end(&mut written)
+            .unwrap();
         assert_eq!(written, data.concat());
     }
 
@@ -472,8 +503,12 @@ mod tests {
     fn empty_vectored_write_is_a_noop() {
         let dir = tempdir().unwrap();
         let mut file = File::create(dir.path().join("empty")).unwrap();
-        WorkerRing::try_new(8).write_vectored(&mut file, &[]).unwrap();
-        WorkerRing::try_new(8).write_vectored(&mut file, &[b""]).unwrap();
+        WorkerRing::try_new(8)
+            .write_vectored(&mut file, &[])
+            .unwrap();
+        WorkerRing::try_new(8)
+            .write_vectored(&mut file, &[b""])
+            .unwrap();
     }
 
     #[test]
@@ -485,8 +520,12 @@ mod tests {
         let mut file = File::open(&path).unwrap();
         let slices: Vec<&[u8]> = vec![b"abc", b"def"];
 
-        assert!(WorkerRing::try_new(8).write_vectored(&mut file, &slices).is_err());
-        assert!(WorkerRing::disabled().write_vectored(&mut file, &slices).is_err());
+        assert!(WorkerRing::try_new(8)
+            .write_vectored(&mut file, &slices)
+            .is_err());
+        assert!(WorkerRing::disabled()
+            .write_vectored(&mut file, &slices)
+            .is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
     }
 }

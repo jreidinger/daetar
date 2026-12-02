@@ -34,7 +34,11 @@ fn test_end_to_end_extraction() {
     file_header.set_mtime(1700000010);
     file_header.set_cksum();
     tar_builder
-        .append_data(&mut file_header, "etc/config.txt", Cursor::new(content.to_vec()))
+        .append_data(
+            &mut file_header,
+            "etc/config.txt",
+            Cursor::new(content.to_vec()),
+        )
         .unwrap();
 
     // 3. Add symlink 'etc/current_config' -> 'config.txt'
@@ -45,7 +49,11 @@ fn test_end_to_end_extraction() {
     sym_header.set_cksum();
     sym_header.set_link_name("config.txt").unwrap();
     tar_builder
-        .append_data(&mut sym_header, "etc/current_config", Cursor::new(Vec::new()))
+        .append_data(
+            &mut sym_header,
+            "etc/current_config",
+            Cursor::new(Vec::new()),
+        )
         .unwrap();
 
     let tar_bytes = tar_builder.into_inner().unwrap();
@@ -101,7 +109,11 @@ fn test_tar_slip_rejection_in_extractor() {
     file_header.set_mode(0o644);
     file_header.set_cksum();
     tar_builder
-        .append_data(&mut file_header, "innocent.txt", Cursor::new(content.to_vec()))
+        .append_data(
+            &mut file_header,
+            "innocent.txt",
+            Cursor::new(content.to_vec()),
+        )
         .unwrap();
 
     let mut tar_bytes = tar_builder.into_inner().unwrap();
@@ -139,7 +151,10 @@ fn test_tar_slip_rejection_in_extractor() {
     let result = extractor.extract(Cursor::new(tar_bytes));
 
     assert!(result.is_err());
-    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
 
     // Verify that escaped file was never written
     let outside_path = target_path.parent().unwrap().join("escaped.txt");
@@ -173,13 +188,18 @@ fn test_fat_symlink_copy_policy_integration() {
     file_header.set_mode(0o755);
     file_header.set_cksum();
     tar_builder
-        .append_data(&mut file_header, "boot/vmlinuz-6.11", Cursor::new(kernel_bytes.to_vec()))
+        .append_data(
+            &mut file_header,
+            "boot/vmlinuz-6.11",
+            Cursor::new(kernel_bytes.to_vec()),
+        )
         .unwrap();
 
     let tar_bytes = tar_builder.into_inner().unwrap();
 
     // Mock mount table where /boot does not support symlinks (vfat)
-    let mut mount_table = daetar::profiler::MountTable::discover(&target_path, IoProfileMode::Auto).unwrap();
+    let mut mount_table =
+        daetar::profiler::MountTable::discover(&target_path, IoProfileMode::Auto).unwrap();
     mount_table.entries.push(daetar::profiler::MountEntry {
         mount_point: target_path.join("boot"),
         fstype: "vfat".to_string(),
@@ -225,7 +245,10 @@ fn test_fat_symlink_copy_policy_integration() {
     let extractor_err = Extractor::new(&cli_err, &budget, &mount_table, ExtractionStats::new());
     let err_result = extractor_err.extract(Cursor::new(tar_bytes));
     assert!(err_result.is_err());
-    assert_eq!(err_result.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(
+        err_result.unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
 }
 
 #[test]
@@ -257,7 +280,11 @@ fn test_fast_path_large_file_extraction() {
     file_header.set_mtime(1700000000);
     file_header.set_cksum();
     tar_builder
-        .append_data(&mut file_header, "var/lib/large_image.raw", Cursor::new(payload.clone()))
+        .append_data(
+            &mut file_header,
+            "var/lib/large_image.raw",
+            Cursor::new(payload.clone()),
+        )
         .unwrap();
 
     let tar_bytes = tar_builder.into_inner().unwrap();
@@ -273,7 +300,10 @@ fn test_fast_path_large_file_extraction() {
 
     let extracted = target_path.join("var/lib/large_image.raw");
     assert!(extracted.is_file());
-    assert_eq!(std::fs::metadata(&extracted).unwrap().len(), payload.len() as u64);
+    assert_eq!(
+        std::fs::metadata(&extracted).unwrap().len(),
+        payload.len() as u64
+    );
     assert_eq!(std::fs::read(&extracted).unwrap(), payload);
 }
 
@@ -356,7 +386,11 @@ fn test_zero_byte_file_extraction() {
     lock_header.set_mtime(1700000000);
     lock_header.set_cksum();
     tar_builder
-        .append_data(&mut lock_header, "etc/.java/.systemPrefs/.system.lock", Cursor::new(Vec::new()))
+        .append_data(
+            &mut lock_header,
+            "etc/.java/.systemPrefs/.system.lock",
+            Cursor::new(Vec::new()),
+        )
         .unwrap();
 
     // 2. Zero-byte file: .systemRootModFile
@@ -367,7 +401,11 @@ fn test_zero_byte_file_extraction() {
     mod_header.set_mtime(1700000000);
     mod_header.set_cksum();
     tar_builder
-        .append_data(&mut mod_header, "etc/.java/.systemPrefs/.systemRootModFile", Cursor::new(Vec::new()))
+        .append_data(
+            &mut mod_header,
+            "etc/.java/.systemPrefs/.systemRootModFile",
+            Cursor::new(Vec::new()),
+        )
         .unwrap();
 
     // 3. Normal file alongside
@@ -379,7 +417,11 @@ fn test_zero_byte_file_extraction() {
     file_header.set_mtime(1700000000);
     file_header.set_cksum();
     tar_builder
-        .append_data(&mut file_header, "etc/.java/config.txt", Cursor::new(content.to_vec()))
+        .append_data(
+            &mut file_header,
+            "etc/.java/config.txt",
+            Cursor::new(content.to_vec()),
+        )
         .unwrap();
 
     let tar_bytes = tar_builder.into_inner().unwrap();
@@ -463,7 +505,11 @@ fn test_reextraction_over_dirty_target() {
     orig_header.set_mode(0o644);
     orig_header.set_cksum();
     tar_builder
-        .append_data(&mut orig_header, "app/orig", Cursor::new(orig_content.to_vec()))
+        .append_data(
+            &mut orig_header,
+            "app/orig",
+            Cursor::new(orig_content.to_vec()),
+        )
         .unwrap();
 
     let mut hard_header = tar::Header::new_gnu();
@@ -499,7 +545,13 @@ fn test_reextraction_over_dirty_target() {
 
     assert!(target_path.join("app/docs/sub").is_dir());
     assert!(target_path.join("app/data").is_file());
-    assert_eq!(std::fs::read(target_path.join("app/data")).unwrap(), content);
+    assert_eq!(
+        std::fs::read(target_path.join("app/data")).unwrap(),
+        content
+    );
     assert!(target_path.join("app/link").is_file());
-    assert_eq!(std::fs::read(target_path.join("app/link")).unwrap(), orig_content);
+    assert_eq!(
+        std::fs::read(target_path.join("app/link")).unwrap(),
+        orig_content
+    );
 }
