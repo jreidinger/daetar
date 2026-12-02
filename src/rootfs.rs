@@ -16,6 +16,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
+use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -59,6 +60,34 @@ fn remove_at(parent: impl AsFd, name: &OsStr) -> Result<(), Errno> {
 fn is_dir_at(parent: impl AsFd, name: &OsStr) -> Result<bool, Errno> {
     let st = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(FileType::from_raw_mode(st.st_mode) == FileType::Directory)
+}
+
+/// Kind of special file created by [`RootDir::mknod`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Fifo,
+    CharDevice,
+    BlockDevice,
+}
+
+impl NodeKind {
+    fn file_type(self) -> FileType {
+        match self {
+            NodeKind::Fifo => FileType::Fifo,
+            NodeKind::CharDevice => FileType::CharacterDevice,
+            NodeKind::BlockDevice => FileType::BlockDevice,
+        }
+    }
+}
+
+impl fmt::Display for NodeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NodeKind::Fifo => "FIFO",
+            NodeKind::CharDevice => "character device",
+            NodeKind::BlockDevice => "block device",
+        })
+    }
 }
 
 /// Handle to the extraction root. Cheap to share between threads (`Arc<RootDir>`).
@@ -209,6 +238,22 @@ impl RootDir {
             Err(Errno::EXIST) => {
                 remove_at(&parent, name)?;
                 Ok(fs::symlinkat(target, &parent, name)?)
+            }
+            other => Ok(other?),
+        }
+    }
+
+    /// Creates a FIFO or device node at `abs`, replacing whatever is there. Device nodes need
+    /// `CAP_MKNOD`; the kernel's `EPERM` is returned to the caller unchanged.
+    pub fn mknod(&self, abs: &Path, kind: NodeKind, mode: u32, major: u32, minor: u32) -> io::Result<()> {
+        let name = self.entry_name(abs)?;
+        let parent = self.ensure_parent(abs)?;
+        let mode = Mode::from_bits_truncate((mode & 0o7777) as _);
+        let dev = fs::makedev(major, minor);
+        match fs::mknodat(&parent, name, kind.file_type(), mode, dev) {
+            Err(Errno::EXIST) => {
+                remove_at(&parent, name)?;
+                Ok(fs::mknodat(&parent, name, kind.file_type(), mode, dev)?)
             }
             other => Ok(other?),
         }
@@ -414,6 +459,32 @@ mod tests {
         // Linking a path to itself must never delete it.
         rd.hard_link(&rd.path().join("target"), &rd.path().join("target")).unwrap();
         assert_eq!(std::fs::read(rd.path().join("target")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn mknod_creates_fifo_and_replaces_existing() {
+        use std::os::unix::fs::FileTypeExt;
+        let (_outer, rd) = setup();
+        std::fs::write(rd.path().join("pipe"), b"old").unwrap();
+        rd.mknod(&rd.path().join("pipe"), NodeKind::Fifo, 0o600, 0, 0).unwrap();
+        assert!(std::fs::symlink_metadata(rd.path().join("pipe")).unwrap().file_type().is_fifo());
+
+        // Missing parents are created.
+        rd.mknod(&rd.path().join("a/b/pipe2"), NodeKind::Fifo, 0o600, 0, 0).unwrap();
+        assert!(rd.path().join("a/b/pipe2").exists());
+    }
+
+    #[test]
+    fn mknod_device_needs_privileges() {
+        use std::os::unix::fs::FileTypeExt;
+        let (_outer, rd) = setup();
+        let result = rd.mknod(&rd.path().join("null"), NodeKind::CharDevice, 0o666, 1, 3);
+        if nix::unistd::geteuid().is_root() {
+            result.unwrap();
+            assert!(std::fs::symlink_metadata(rd.path().join("null")).unwrap().file_type().is_char_device());
+        } else {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        }
     }
 
     #[test]

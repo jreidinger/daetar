@@ -13,7 +13,7 @@ use crate::metadata::{
     apply_deferred_directory_metadata, parse_pax_xattrs, DirMetadata, FileMetadata,
 };
 use crate::profiler::{MountIoProfile, MountTable};
-use crate::rootfs::RootDir;
+use crate::rootfs::{NodeKind, RootDir};
 use crate::security::sanitize_archive_path;
 use crate::stats::ExtractionStats;
 use crate::symlink::{handle_symlink_entry, resolve_deferred_fat_symlinks, DeferredFatSymlink};
@@ -28,6 +28,16 @@ fn hash_directory(parent: &Path, num_workers: usize) -> usize {
     parent.hash(&mut hasher);
     (hasher.finish() as usize) % num_workers
 }
+/// Maps a tar entry type to the special file it describes, if any.
+fn special_node_kind(entry_type: tar::EntryType) -> Option<NodeKind> {
+    match entry_type {
+        t if t.is_fifo() => Some(NodeKind::Fifo),
+        t if t.is_character_special() => Some(NodeKind::CharDevice),
+        t if t.is_block_special() => Some(NodeKind::BlockDevice),
+        _ => None,
+    }
+}
+
 /// Checks a chunk out of the pool (blocking when it is exhausted) and fills it with `len` bytes
 /// from the current tar entry. An error drops the chunk, which returns it to the pool.
 fn read_chunk<R: Read>(
@@ -133,11 +143,27 @@ impl<'a> Extractor<'a> {
 
             let mut entry = entry_res?;
             let entry_type = entry.header().entry_type();
+
+            // GNU volume label ('V'): a tape label, not a file. GNU tar ignores it on extraction.
+            if entry_type.as_byte() == b'V' {
+                continue;
+            }
+
+            // PAX/GNU extension records describe other entries and carry no file of their own
+            // (the tar crate has already applied the per-entry ones).
+            if entry_type.is_pax_global_extensions()
+                || entry_type.is_pax_local_extensions()
+                || entry_type.is_gnu_longname()
+                || entry_type.is_gnu_longlink()
+            {
+                continue;
+            }
             let uid = entry.header().uid().unwrap_or(0);
             let gid = entry.header().gid().unwrap_or(0);
             let mode = entry.header().mode().unwrap_or(0o644);
             let mtime = entry.header().mtime().unwrap_or(0) as i64;
-            let size = entry.header().size().unwrap_or(0);
+            // The real size: for sparse entries the header holds only the stored size.
+            let size = entry.size();
 
             let raw_path = entry.path()?.to_path_buf();
             let dest_path = sanitize_archive_path(&self.cli.target, &raw_path).map_err(|e| {
@@ -149,7 +175,9 @@ impl<'a> Extractor<'a> {
             // Longest-Prefix Mount Route Lookup
             let target_mount = self.mount_table.route(&dest_path);
 
-            if entry_type.is_dir() {
+            // 'D' is a GNU incremental-dump directory; like GNU tar we create the directory and
+            // ignore its dump listing (the tar iterator skips the body).
+            if entry_type.is_dir() || entry_type.as_byte() == b'D' {
                 // Directories: Eagerly create with permissive mode, defer metadata
                 root.create_dir(&dest_path)?;
                 self.stats.dirs_count += 1;
@@ -193,7 +221,25 @@ impl<'a> Extractor<'a> {
                     })?;
                     self.deferred_hard_links.push((dest_path, target_path));
                 }
-            } else if entry_type.is_file() {
+            } else if let Some(kind) = special_node_kind(entry_type) {
+                self.stats.special_nodes_count += 1;
+                let major = entry.header().device_major()?.unwrap_or(0);
+                let minor = entry.header().device_minor()?.unwrap_or(0);
+                // Like GNU tar, report and carry on: unprivileged runs cannot create devices.
+                if let Err(e) = root.mknod(&dest_path, kind, mode, major, minor) {
+                    self.stats.special_nodes_failed += 1;
+                    eprintln!("daetar: warning: cannot create {} '{}': {}", kind, dest_path.display(), e);
+                }
+            } else {
+                // Regular files, plus everything else: POSIX, GNU tar and the tar crate all treat an
+                // unrecognized typeflag as a regular file. GNU tar warns about it, and so do we.
+                if !matches!(entry_type.as_byte(), b'0' | 0 | b'7' | b'S') {
+                    eprintln!(
+                        "daetar: warning: {}: unknown file type '{}', extracted as normal file",
+                        dest_path.display(),
+                        entry_type.as_byte().escape_ascii()
+                    );
+                }
                 if let Some(parent) = dest_path.parent() {
                     if last_parent_dir.as_deref() != Some(parent) {
                         root.ensure_dir_all(parent)?;

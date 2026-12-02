@@ -51,6 +51,30 @@ impl TarBuilder {
         self
     }
 
+    /// Entry of an arbitrary type with a payload (e.g. `Continuous`, or unknown typeflags).
+    pub fn typed(mut self, path: &str, kind: tar::EntryType, content: &[u8], mode: u32) -> Self {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(content.len() as u64);
+        h.set_mode(mode);
+        h.set_cksum();
+        self.inner.append_data(&mut h, path, Cursor::new(content.to_vec())).unwrap();
+        self
+    }
+
+    /// FIFO or device entry (`major`/`minor` are ignored for FIFOs).
+    pub fn special(mut self, path: &str, kind: tar::EntryType, mode: u32, major: u32, minor: u32) -> Self {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(0);
+        h.set_mode(mode);
+        h.set_device_major(major).unwrap();
+        h.set_device_minor(minor).unwrap();
+        h.set_cksum();
+        self.inner.append_data(&mut h, path, Cursor::new(Vec::new())).unwrap();
+        self
+    }
+
     pub fn build(self) -> Vec<u8> {
         self.inner.into_inner().unwrap()
     }

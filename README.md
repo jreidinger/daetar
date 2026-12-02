@@ -24,7 +24,7 @@ Daetar sits at the end of a decompression pipeline (e.g., `zstd -d -T0 | daetar 
   * **Files:** Enforces exact kernel syscall ordering: `fchown` $\to$ `fchmod` $\to$ `fsetxattr` $\to$ `futimens` $\to$ `close`. Redundant `fchown` (for `root:root`) and `fchmod` (for standard modes) are safely bypassed when running as root with cleared umask.
   * **Directories:** Creates directories eagerly with permissive permissions (`0755`), deferring metadata application to stream EOF in **reverse depth order** (deepest subdirectories up to root), guaranteeing child writes never overwrite parent directory timestamps.
 * **Security & Tar Slip Protection:**
-  Lexically normalizes archive paths, rejecting any path traversal (`..` escaping target root) or absolute path escape with a fatal security error. Symlinks are jailed strictly to `--target`.
+  Archive paths are normalized lexically (a `..` escaping the target is a fatal error), and every filesystem access is then resolved *inside* `--target` with `openat2(RESOLVE_IN_ROOT)`, like a `chroot`. Archive symlinks such as `/bin -> usr/bin` or absolute links work, but can never lead outside the target; a symlink that dangles inside the root makes entries below it fail instead of being written somewhere else. This requires **Linux 5.6+**: without `openat2` daetar aborts at startup with an explanatory message, because a hand-written fallback would be a TOCTOU risk.
 * **Telemetry & Bottleneck Diagnostics (`--stats`):**
   Provides high-resolution phase timers, payload throughput breakdowns (small vs. large files), pipeline stall diagnostics (storage backpressure vs. upstream decompressor starvation), and atomic operation/syscall counters.
 
@@ -40,6 +40,26 @@ Daetar sits at the end of a decompression pipeline (e.g., `zstd -d -T0 | daetar 
 | `-w, --workers <N>` | Integer | Auto (CPU/Storage) | Override automatic worker thread pool sizing (excludes main reader thread). Configures parallel NVMe/SSD workers; rotary workers clamp to `clamp(N / 2, 2, 4)`. |
 | `--io-profile <MODE>` | `auto`, `parallel`, `sequential` | `auto` | Override hardware-detected I/O profile. |
 | `--stats` | Flag (boolean) | `false` | Print detailed phase timings, throughput, and bottleneck diagnostics to `stderr` upon completion. |
+
+---
+
+## Archive Entry Handling
+
+Reference behavior is **GNU `tar -x`**. Where GNU tar and the Rust `tar` crate differ, GNU tar wins; the `tar` crate is only used to parse the stream.
+
+| Entry | Behavior | Why |
+| :--- | :--- | :--- |
+| Regular, `Continuous` (`7`) | Regular file | All references agree. |
+| Unknown typeflag | Regular file, with a warning | POSIX/GNU tar behavior. |
+| GNU sparse (`S`) | Regular file of the real size; holes are written as zeros (the result is not sparse) | Simple and correct; a known limitation. |
+| FIFO | Created with `mknod` | The `tar` crate would silently create an empty regular file. |
+| Character/block device | Created with `mknod`. If that fails (e.g. no `CAP_MKNOD`) a warning is printed, the node is counted in `--stats`, and extraction **continues** | Same as GNU tar; unprivileged runs must not abort. |
+| `D` (GNU dumpdir) | Directory; the dump listing is ignored | GNU tar. The `tar` crate would create a file. |
+| `V` (volume label) | Ignored, no file | GNU tar. The `tar` crate would create an empty file. |
+| PAX `x`, GNU `L`/`K` | Applied to the following entry | All references agree. |
+| PAX global `g` | Currently ignored (as in the `tar` crate). **Planned:** apply global `mtime`/`uid`/`gid`/xattr to following entries, local records winning (GNU tar) | Rare in practice (`git archive` only emits `comment`). |
+
+An existing file, symlink or directory at an entry's path is replaced (directories recursively, never following symlinks).
 
 ---
 
@@ -115,7 +135,7 @@ Operation & Syscall Counters:
 
 ### Prerequisites
 * Rust 1.75+ (Edition 2021)
-* Linux kernel with standard POSIX headers
+* Linux 5.6+ (`openat2` is required for the symlink jail)
 
 ### Compile Release Binary
 ```bash

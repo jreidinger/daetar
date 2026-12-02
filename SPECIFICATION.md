@@ -252,14 +252,35 @@ Operation & Syscall Counters:
 ====================================
 ```
 
+### 4.7 Archive Entry Handling & Jailed Root (`extractor.rs`, `rootfs.rs`)
+
+**Reference behavior is GNU `tar -x`.** The `tar` crate is used only to parse the stream; where GNU tar and the crate disagree, GNU tar is followed.
+
+| Entry | Behavior |
+| :--- | :--- |
+| Regular, `Continuous` (`7`) | Regular file (via the normal small/large-file paths, using `entry.size()`). |
+| Unknown typeflag | Regular file plus a GNU-style warning (`unknown file type 'Z', extracted as normal file`). |
+| GNU sparse (`S`) | Regular file of the real size; holes are expanded to zeros. Hole preservation is a known limitation. |
+| FIFO, char/block device | `mknodat` through `RootDir::mknod`. Failure (typically `EPERM` without `CAP_MKNOD`) is a warning plus `special_nodes_failed` in stats; extraction continues. |
+| `D` dumpdir | Directory; listing body ignored. |
+| `V` volume label | Skipped. |
+| PAX `x`, GNU `L`/`K` | Consumed by the `tar` iterator and applied to the next entry; never extracted as files. |
+| PAX global `g` | Skipped for now. Planned: overlay global `mtime`/`uid`/`gid`/xattr under per-entry records, as GNU tar does. |
+
+**Decisions and rationale**
+
+* **Not delegating special entries to `tar::Entry::unpack`.** Verified against tar 0.4.46: it has no `mknod` support and turns FIFO/device entries into empty regular files without an error. `unpack_in` also validates parents by host-side `canonicalize`, which rejects chroot-style absolute links and bypasses the jail. Unknown types follow the crate's (and POSIX's) "treat as regular file" rule through our own file path instead.
+* **All filesystem access goes through `RootDir`.** A parent directory is resolved once (one `openat2`), its fd is cached per worker, and each file is created with a single `openat(fd, name, O_CREAT|O_EXCL|O_NOFOLLOW)`, so the jail adds no syscalls per file. Existing entries are replaced (`unlinkat`, recursive for directories, never following symlinks).
+* **`openat2` is mandatory; there is no fallback.** A manual component-by-component resolver is exactly the code that hides TOCTOU bugs. `RootDir::open` panics with a "Linux 5.6+ required" message (also when a container seccomp profile blocks `openat2`).
+* **Dangling in-root symlinks fail, they do not escape.** `escape -> /host/path` resolves to `<target>/host/path`; if that does not exist, entries below the link error out.
+* **Directories are created `0755` and finalized at stream end** in reverse depth order; the process runs with `umask(0)`, so `mkdir` modes are exact.
+
 ---
 
 ## 5. Security & Resource Constraints
 
-* **Tar Slip & Path Traversal Protection:** Every archive path is normalized lexically before touching disk. Any path containing `..` components that escape `--target`, or absolute paths attempting to traverse outside `--target`, immediately aborts the process with a fatal security error.
-* **Symlink Jail Enforcement:**
-  * Regular symlink creation never follows host symlinks during parent directory resolution.
-  * When `--fat-symlinks=copy` resolves a symlink target, path resolution is strictly jailed to `--target` so an archive symlink pointing to `/etc/shadow` or `../../../../host/file` cannot read from the host filesystem.
+* **Tar Slip & Path Traversal Protection:** Archive paths are normalized lexically first; a path whose `..` components escape `--target` aborts extraction with a fatal security error. This is only a first line of defense (see 4.7): lexical checks cannot see symlinks created earlier in the same archive.
+* **Symlink Jail Enforcement:** All access to the target tree goes through `RootDir` (`rootfs.rs`), which resolves every path with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`. `..` and absolute symlinks are clamped to `--target` exactly as in a `chroot`, so legitimate rootfs links (`/bin -> usr/bin`) work and escapes are impossible. This also covers `--fat-symlinks=copy`: link targets are opened through the jail, so an archive symlink to `/etc/shadow` cannot read host files.
 * **Bounded & Adaptive Memory Usage:** Enforced via fixed-budget reusable buffer pools for small files and direct streaming for large files (`>= Big Buffer Threshold`), scaling automatically with host RAM (`auto`) or strictly honoring `--memory-limit`.
 * **Cross-Architecture Portability:** Avoids x86-only assumptions; builds cleanly on `x86_64`, `aarch64`, `riscv64`, `s390x`, and `ppc64le` (using `io-uring` with `bindgen` support where needed and clean syscall fallbacks).
 
@@ -276,6 +297,7 @@ smallvec = { version = "1.13", features = ["union"] }
 nix = { version = "0.29", features = ["fs", "ioctl", "user"] }
 xattr = "1.3"
 io-uring = { version = "0.7", features = ["bindgen"] }
+rustix = { version = "1", features = ["fs"] }   # safe *at syscalls, openat2, mknodat
 ```
 
 *(Note: Deliberately excludes `tokio` and heavy async runtimes to keep binary size small, startup instantaneous, and scheduling deterministic across all supported architectures.)*

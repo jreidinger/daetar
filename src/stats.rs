@@ -39,6 +39,9 @@ pub struct ExtractionStats {
     pub dirs_count: u64,
     pub symlinks_count: u64,
     pub fat_symlink_copies_count: u64,
+    /// FIFOs and device nodes created, and how many of them could not be created.
+    pub special_nodes_count: u64,
+    pub special_nodes_failed: u64,
 
     pub backpressure_stall_duration: Duration,
     pub upstream_starvation_duration: Duration,
@@ -70,6 +73,8 @@ impl ExtractionStats {
             dirs_count: 0,
             symlinks_count: 0,
             fat_symlink_copies_count: 0,
+            special_nodes_count: 0,
+            special_nodes_failed: 0,
 
             backpressure_stall_duration: Duration::ZERO,
             upstream_starvation_duration: Duration::ZERO,
@@ -135,6 +140,12 @@ impl ExtractionStats {
             "  Symlinks:             {} ({} resolved to FAT)",
             self.symlinks_count, self.fat_symlink_copies_count
         );
+        if self.special_nodes_count > 0 {
+            eprintln!(
+                "  Special Nodes:        {} ({} failed)",
+                self.special_nodes_count, self.special_nodes_failed
+            );
+        }
         eprintln!(
             "  Total Extracted:      {:.2} MB ({:.1} MB/s effective)",
             total_mb, effective_mb_s
