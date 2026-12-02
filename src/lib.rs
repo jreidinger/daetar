@@ -2,6 +2,7 @@ pub mod buffer_pool;
 pub mod cli;
 pub mod extractor;
 pub mod fast_path;
+pub mod header;
 pub mod memory;
 pub mod metadata;
 pub mod profiler;

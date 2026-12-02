@@ -72,6 +72,13 @@ pub struct DirMetadata {
     pub policy: PermissionPolicy,
 }
 
+/// Narrows a tar uid/gid to the kernel's 32-bit id; larger values cannot exist on Linux.
+fn id_u32(value: u64, what: &str) -> std::io::Result<u32> {
+    u32::try_from(value).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} {value} is out of range"))
+    })
+}
+
 /// Converts seconds since the epoch (possibly negative) to a `SystemTime`.
 fn system_time(secs: i64) -> std::time::SystemTime {
     if secs >= 0 {
@@ -105,8 +112,8 @@ pub fn apply_file_metadata(
         if let Some(o) = ops {
             o.fchown_calls.fetch_add(1, Ordering::Relaxed);
         }
-        let uid = nix::unistd::Uid::from_raw(meta.uid as u32);
-        let gid = nix::unistd::Gid::from_raw(meta.gid as u32);
+        let uid = nix::unistd::Uid::from_raw(id_u32(meta.uid, "uid")?);
+        let gid = nix::unistd::Gid::from_raw(id_u32(meta.gid, "gid")?);
         if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
             // If not running as root, ignore EPERM for chown
             if !meta.policy.tolerates(e as i32) {
@@ -192,7 +199,6 @@ pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata)
     use rustix::fs::{chmodat, chownat, utimensat, AtFlags, Mode, Timestamps};
     use rustix::fs::{Gid, Uid};
 
-    let invalid = |what| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} out of range"));
     let (dir, name) = root.parent_and_name(path)?;
     let tolerate = |res: Result<(), rustix::io::Errno>| match res {
         Err(e) if !meta.policy.tolerates(e.raw_os_error()) => Err(std::io::Error::from(e)),
@@ -201,8 +207,8 @@ pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata)
 
     // A newly created entry is already owned by the running user; only root can change that.
     if is_root() && (meta.uid != 0 || meta.gid != 0) {
-        let uid = Uid::from_raw(u32::try_from(meta.uid).map_err(|_| invalid("uid"))?);
-        let gid = Gid::from_raw(u32::try_from(meta.gid).map_err(|_| invalid("gid"))?);
+        let uid = Uid::from_raw(id_u32(meta.uid, "uid")?);
+        let gid = Gid::from_raw(id_u32(meta.gid, "gid")?);
         tolerate(chownat(&dir, name, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW))?;
     }
 
@@ -279,8 +285,8 @@ pub fn apply_deferred_directory_metadata(
 
         // 1. chown
         if !is_root || dir.uid != 0 || dir.gid != 0 {
-            let uid = nix::unistd::Uid::from_raw(dir.uid as u32);
-            let gid = nix::unistd::Gid::from_raw(dir.gid as u32);
+            let uid = nix::unistd::Uid::from_raw(id_u32(dir.uid, "uid")?);
+            let gid = nix::unistd::Gid::from_raw(id_u32(dir.gid, "gid")?);
             if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
                 if !dir.policy.tolerates(e as i32) {
                     return Err(std::io::Error::from_raw_os_error(e as i32));
@@ -484,5 +490,13 @@ mod tests {
         assert!(!PermissionPolicy::Strict.tolerates(libc::EPERM));
         assert!(PermissionPolicy::Tolerant.tolerates(libc::EPERM));
         assert!(!PermissionPolicy::Tolerant.tolerates(libc::EIO));
+    }
+
+    #[test]
+    fn ids_beyond_u32_are_rejected_not_truncated() {
+        assert_eq!(id_u32(4_294_967_295, "uid").unwrap(), u32::MAX);
+        // 2^32 would silently become 0 (root) with `as u32`.
+        let err = id_u32(1 << 32, "uid").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

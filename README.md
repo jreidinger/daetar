@@ -61,6 +61,8 @@ Reference behavior is **GNU `tar -x`**. Where GNU tar and the Rust `tar` crate d
 
 An existing file, symlink or directory at an entry's path is replaced (directories recursively, never following symlinks).
 
+**Header numbers** (`uid`, `gid`, `mode`, `mtime`): a blank field is read as 0, as GNU tar does; a malformed one is an error naming the entry and field (GNU tar prints the same complaint but continues and exits with status 2; daetar stops rather than guess a uid or mode). A uid/gid above 32 bits is an error, never truncated.
+
 **Permission errors** (`EPERM` from `chown`/`chmod`/`utimens`/xattrs) depend on the mount an entry lands on: they are ignored when running unprivileged or on mounts that cannot store POSIX ownership (FAT, exFAT, iso9660, udf, network filesystems), and are **fatal when running as root on a filesystem that supports ownership**, where they signal a real problem. `ENOTSUP` (attribute not storable) is always ignored.
 
 ---

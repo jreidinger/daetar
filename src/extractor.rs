@@ -8,6 +8,7 @@ use std::time::Instant;
 use crate::buffer_pool::{Chunk, ChunkPool};
 use crate::cli::Cli;
 use crate::fast_path::FastPathStreamer;
+use crate::header::{read_attrs, EntryAttrs};
 use crate::memory::MemoryBudget;
 use crate::metadata::{
     apply_deferred_directory_metadata, apply_nofollow_metadata, parse_pax_xattrs, DirMetadata,
@@ -159,14 +160,11 @@ impl<'a> Extractor<'a> {
             {
                 continue;
             }
-            let uid = entry.header().uid().unwrap_or(0);
-            let gid = entry.header().gid().unwrap_or(0);
-            let mode = entry.header().mode().unwrap_or(0o644);
-            let mtime = entry.header().mtime().unwrap_or(0) as i64;
             // The real size: for sparse entries the header holds only the stored size.
             let size = entry.size();
 
             let raw_path = entry.path()?.to_path_buf();
+            let EntryAttrs { uid, gid, mode, mtime } = read_attrs(entry.header(), &raw_path)?;
             let dest_path = sanitize_archive_path(&self.cli.target, &raw_path).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
             })?;
@@ -222,7 +220,6 @@ impl<'a> Extractor<'a> {
                 }
             } else if entry_type.is_hard_link() {
                 if let Some(target) = entry.link_name()? {
-                    self.stats.symlinks_count += 1;
                     let target_path = sanitize_archive_path(&self.cli.target, &target).map_err(|e| {
                         std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
                     })?;

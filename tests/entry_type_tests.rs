@@ -137,3 +137,52 @@ fn fifo_gets_mode_and_mtime() {
     assert_eq!(st.permissions().mode() & 0o7777, 0o666);
     assert_eq!(st.mtime(), 1_700_000_000);
 }
+
+#[test]
+fn hard_links_are_not_counted_as_symlinks() {
+    use std::io::Cursor;
+    let target = tempdir().unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, kind, link, data) in [
+        ("orig", EntryType::Regular, None, &b"data"[..]),
+        ("sym", EntryType::Symlink, Some("orig"), &b""[..]),
+        ("hard", EntryType::Link, Some("orig"), &b""[..]),
+    ] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        if let Some(l) = link {
+            h.set_link_name(l).unwrap();
+        }
+        h.set_cksum();
+        builder.append_data(&mut h, name, Cursor::new(data.to_vec())).unwrap();
+    }
+
+    let stats = extract(target.path(), builder.into_inner().unwrap()).unwrap();
+
+    assert_eq!(stats.symlinks_count, 1);
+    assert_eq!(stats.ops.hard_links_created.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[test]
+fn blank_header_numbers_are_zero_but_garbage_is_rejected() {
+    // GNU tar reads an all-NUL uid as 0 but refuses garbage; build both by patching the header.
+    fn patched(range: std::ops::Range<usize>, fill: u8) -> Vec<u8> {
+        let mut bytes = TarBuilder::new().file("f.txt", b"abc", 0o644).build();
+        bytes[range].fill(fill);
+        bytes[148..156].fill(b' ');
+        let sum: u32 = bytes[..512].iter().map(|&b| b as u32).sum();
+        bytes[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        bytes
+    }
+
+    let blank = tempdir().unwrap();
+    extract(blank.path(), patched(108..116, 0)).expect("blank uid is accepted");
+    assert_eq!(std::fs::read(blank.path().join("f.txt")).unwrap(), b"abc");
+
+    let garbage = tempdir().unwrap();
+    let err = extract(garbage.path(), patched(108..116, b'z')).unwrap_err();
+    assert!(err.to_string().contains("uid") && err.to_string().contains("f.txt"), "{err}");
+    assert!(!garbage.path().join("f.txt").exists(), "nothing may be created from a corrupt header");
+}
