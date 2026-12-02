@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::{extract, TarBuilder};
-use daetar::buffer_pool::{ChunkHandle, ChunkPool};
+use daetar::buffer_pool::ChunkPool;
 use daetar::metadata::FileMetadata;
 use daetar::stats::OpCounters;
 use daetar::task::{ExtractTask, TaskPayload};
@@ -69,7 +69,7 @@ fn failed_worker_returns_queued_chunks() {
     let pool = ChunkPool::new(16, 64 * 1024);
     let root = Arc::new(daetar::rootfs::RootDir::open(dir.path()).unwrap());
     let ops = Arc::new(OpCounters::default());
-    let (workers, txs) = WorkerPool::spawn(1, 16, Arc::clone(&pool), root, false, ops);
+    let (workers, txs) = WorkerPool::spawn(1, 16, root, false, ops);
 
     let meta = || FileMetadata {
         uid: 0,
@@ -81,11 +81,12 @@ fn failed_worker_returns_queued_chunks() {
     };
     // Every destination lives below a regular file, so the first creation fails.
     for i in 0..8 {
-        let id = pool.checkout();
+        let mut chunk = pool.checkout();
+        chunk.set_len(1);
         txs[0]
             .send(ExtractTask::SmallFile {
                 dest_path: blocker.join(format!("child{i}")),
-                payload: TaskPayload::Single(ChunkHandle { chunk_id: id, len: 1 }),
+                payload: TaskPayload::Single(chunk),
                 metadata: meta(),
             })
             .ok();

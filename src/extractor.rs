@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::buffer_pool::{ChunkHandle, ChunkPool, CHUNK_SIZE};
+use crate::buffer_pool::{Chunk, ChunkPool};
 use crate::cli::Cli;
 use crate::fast_path::FastPathStreamer;
 use crate::memory::MemoryBudget;
@@ -28,6 +28,19 @@ fn hash_directory(parent: &Path, num_workers: usize) -> usize {
     parent.hash(&mut hasher);
     (hasher.finish() as usize) % num_workers
 }
+/// Checks a chunk out of the pool (blocking when it is exhausted) and fills it with `len` bytes
+/// from the current tar entry. An error drops the chunk, which returns it to the pool.
+fn read_chunk<R: Read>(
+    pool: &std::sync::Arc<ChunkPool>,
+    entry: &mut R,
+    len: usize,
+) -> std::io::Result<Chunk> {
+    let mut chunk = pool.checkout();
+    entry.read_exact(&mut chunk.as_mut_slice()[..len])?;
+    chunk.set_len(len);
+    Ok(chunk)
+}
+
 pub struct Extractor<'a> {
     cli: &'a Cli,
     budget: &'a MemoryBudget,
@@ -81,7 +94,6 @@ impl<'a> Extractor<'a> {
         let (parallel_pool, parallel_txs) = WorkerPool::spawn(
             parallel_workers,
             self.budget.parallel_channel_depth,
-            std::sync::Arc::clone(&chunk_pool),
             std::sync::Arc::clone(&root),
             true, // enable io_uring with automatic fallback
             std::sync::Arc::clone(&self.stats.ops),
@@ -91,7 +103,6 @@ impl<'a> Extractor<'a> {
             let (pool, txs) = WorkerPool::spawn(
                 rotary_workers,
                 self.budget.rotary_channel_depth,
-                std::sync::Arc::clone(&chunk_pool),
                 std::sync::Arc::clone(&root),
                 false, // rotary uses standard sequential POSIX writes
                 std::sync::Arc::clone(&self.stats.ops),
@@ -247,35 +258,20 @@ impl<'a> Extractor<'a> {
                     self.stats.small_files_count += 1;
                     self.stats.small_files_bytes += size;
 
+                    let chunk_size = chunk_pool.chunk_size() as u64;
                     let payload = if size == 0 {
                         TaskPayload::Empty
-                    } else if size <= CHUNK_SIZE as u64 {
-                        let chunk_id = chunk_pool.checkout();
-                        unsafe {
-                            let slice = chunk_pool.get_slice_mut(chunk_id);
-                            entry.read_exact(&mut slice[..size as usize])?;
-                        }
-                        TaskPayload::Single(ChunkHandle {
-                            chunk_id,
-                            len: size as u32,
-                        })
+                    } else if size <= chunk_size {
+                        TaskPayload::Single(read_chunk(&chunk_pool, &mut entry, size as usize)?)
                     } else {
-                        let mut handles = SmallVec::new();
+                        let mut chunks = SmallVec::new();
                         let mut remaining = size;
                         while remaining > 0 {
-                            let chunk_id = chunk_pool.checkout();
-                            let to_read = (CHUNK_SIZE as u64).min(remaining) as usize;
-                            unsafe {
-                                let slice = chunk_pool.get_slice_mut(chunk_id);
-                                entry.read_exact(&mut slice[..to_read])?;
-                            }
-                            handles.push(ChunkHandle {
-                                chunk_id,
-                                len: to_read as u32,
-                            });
+                            let to_read = chunk_size.min(remaining) as usize;
+                            chunks.push(read_chunk(&chunk_pool, &mut entry, to_read)?);
                             remaining -= to_read as u64;
                         }
-                        TaskPayload::Multi(handles)
+                        TaskPayload::Multi(chunks)
                     };
 
                     self.stats.bytes_written += size;

@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use crate::buffer_pool::ChunkPool;
 use crate::metadata::apply_file_metadata;
 use crate::rootfs::RootDir;
 use crate::task::{ExtractTask, TaskPayload};
@@ -127,7 +126,6 @@ impl WorkerPool {
     pub fn spawn(
         worker_count: usize,
         channel_depth: usize,
-        chunk_pool: Arc<ChunkPool>,
         root: Arc<RootDir>,
         enable_io_uring: bool,
         ops: Arc<crate::stats::OpCounters>,
@@ -140,7 +138,6 @@ impl WorkerPool {
         for _ in 0..worker_count {
             let (sender, rx) = bounded::<ExtractTask>(channel_depth);
             senders.push(sender);
-            let pool = Arc::clone(&chunk_pool);
             let root = Arc::clone(&root);
             let err_flag = Arc::clone(&has_error);
             let err_store = Arc::clone(&last_error);
@@ -159,11 +156,7 @@ impl WorkerPool {
                 while let Ok(task) = rx.recv() {
                     if err_flag.load(Ordering::Relaxed) {
                         // The pool has failed. Keep draining the queue so the reader never blocks
-                        // on a full channel, but return the chunks of every discarded task:
-                        // leaking them would deadlock the reader in `ChunkPool::checkout`.
-                        if let ExtractTask::SmallFile { payload, .. } = &task {
-                            pool.return_chunks(payload.handles());
-                        }
+                        // on a full channel; dropping the task returns its chunks to the pool.
                         continue;
                     }
 
@@ -189,7 +182,6 @@ impl WorkerPool {
                                         format!("Failed to create file '{:?}': {}", dest_path, e),
                                     );
                                     eprintln!("daetar: {}", err);
-                                    pool.return_chunks(payload.handles());
                                     err_flag.store(true, Ordering::SeqCst);
                                     *err_store.lock().unwrap() =
                                         Some(std::io::Error::new(err.kind(), err.to_string()));
@@ -203,15 +195,13 @@ impl WorkerPool {
                             // Zero heap allocations, zero iovec setup overhead!
                             let write_res = match &payload {
                                 TaskPayload::Empty => Ok(()),
-                                TaskPayload::Single(handle) => {
+                                TaskPayload::Single(chunk) => {
                                     op_counters.write_calls.fetch_add(1, Ordering::Relaxed);
-                                    let slice = pool.get_slice(*handle);
-                                    file.write_all(slice).and_then(|_| file.flush())
+                                    file.write_all(chunk.as_slice()).and_then(|_| file.flush())
                                 }
-                                TaskPayload::Multi(handles) => {
+                                TaskPayload::Multi(chunks) => {
                                     op_counters.write_calls.fetch_add(1, Ordering::Relaxed);
-                                    let slices: Vec<&[u8]> =
-                                        handles.iter().map(|&h| pool.get_slice(h)).collect();
+                                    let slices: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
                                     worker_ring.write_vectored(&mut file, &slices).and_then(|_| file.flush())
                                 }
                             };
@@ -222,7 +212,6 @@ impl WorkerPool {
                                     format!("Failed to write payload to '{:?}': {}", dest_path, e),
                                 );
                                 eprintln!("daetar: {}", err);
-                                pool.return_chunks(payload.handles());
                                 err_flag.store(true, Ordering::SeqCst);
                                 *err_store.lock().unwrap() =
                                     Some(std::io::Error::new(err.kind(), err.to_string()));
@@ -230,13 +219,15 @@ impl WorkerPool {
                                 continue;
                             }
 
+                            // Return the chunks to the pool before the (slower) metadata syscalls.
+                            drop(payload);
+
                             if let Err(e) = apply_file_metadata(&file, &metadata, Some(&op_counters)) {
                                 let err = std::io::Error::new(
                                     e.kind(),
                                     format!("Failed to apply metadata on '{:?}': {}", dest_path, e),
                                 );
                                 eprintln!("daetar: {}", err);
-                                pool.return_chunks(payload.handles());
                                 err_flag.store(true, Ordering::SeqCst);
                                 *err_store.lock().unwrap() =
                                     Some(std::io::Error::new(err.kind(), err.to_string()));
@@ -245,7 +236,6 @@ impl WorkerPool {
                             }
 
                             drop(file);
-                            pool.return_chunks(payload.handles());
                         }
                         ExtractTask::FinalizeBigFile { file, metadata } => {
                             if let Err(e) = apply_file_metadata(&file, &metadata, Some(&op_counters)) {
@@ -325,7 +315,7 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer_pool::ChunkHandle;
+    use crate::buffer_pool::ChunkPool;
     use crate::metadata::FileMetadata;
     use crate::task::TaskPayload;
     use std::collections::HashMap;
@@ -337,23 +327,16 @@ mod tests {
         let target_file = dir.path().join("small_worker_test.txt");
 
         let chunk_pool = ChunkPool::new(8, 64 * 1024);
-        let chunk_id = chunk_pool.checkout();
-        unsafe {
-            let slice = chunk_pool.get_slice_mut(chunk_id);
-            slice[0..11].copy_from_slice(b"worker data");
-        }
-
-        let handle = ChunkHandle {
-            chunk_id,
-            len: 11,
-        };
+        let mut chunk = chunk_pool.checkout();
+        chunk.as_mut_slice()[0..11].copy_from_slice(b"worker data");
+        chunk.set_len(11);
         let ops = Arc::new(crate::stats::OpCounters::default());
         let root = Arc::new(RootDir::open(dir.path()).unwrap());
-        let (pool, txs) = WorkerPool::spawn(2, 16, Arc::clone(&chunk_pool), root, false, ops);
+        let (pool, txs) = WorkerPool::spawn(2, 16, root, false, ops);
 
         let task = ExtractTask::SmallFile {
             dest_path: target_file.clone(),
-            payload: TaskPayload::Single(handle),
+            payload: TaskPayload::Single(chunk),
             metadata: FileMetadata {
                 uid: 1000,
                 gid: 1000,
