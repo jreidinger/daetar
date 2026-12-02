@@ -50,66 +50,141 @@ fn create_file_cached(
     }
 }
 
+/// `user_data` of the single request that is ever in flight on a worker ring.
+const WRITEV_TOKEN: u64 = 1;
+
+/// How a ring write attempt ended without the payload being fully written.
+enum RingOutcome {
+    /// The whole payload was written.
+    Done,
+    /// Nothing is in flight; the caller should redo the write with plain syscalls.
+    Fallback,
+    /// A real I/O error reported by the kernel for this write.
+    Failed(std::io::Error),
+    /// The ring is in an unknown state (a request may still be pending); stop using it.
+    Broken,
+}
+
+/// Per-worker `io_uring` used for vectored writes of multi-chunk files.
+///
+/// Only one request is ever outstanding: it is submitted and waited for before returning, so
+/// the buffers it references (the iovec array and the pool chunks) outlive the kernel's use.
 pub struct WorkerRing {
     ring: Option<io_uring::IoUring>,
 }
 
 impl WorkerRing {
+    /// Creates a ring of `depth` entries; without kernel support the ring is simply absent and
+    /// writes use plain `writev`.
     pub fn try_new(depth: u32) -> Self {
-        let ring = io_uring::IoUring::new(depth).ok();
-        Self { ring }
+        Self { ring: io_uring::IoUring::new(depth).ok() }
     }
 
+    /// A ring-less instance that always uses plain `writev`.
+    pub fn disabled() -> Self {
+        Self { ring: None }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.ring.is_some()
+    }
+
+    /// Writes all `slices` to the start of `file` (a freshly created, empty file).
     pub fn write_vectored(&mut self, file: &mut File, slices: &[&[u8]]) -> std::io::Result<()> {
-        let total_expected: usize = slices.iter().map(|s| s.len()).sum();
-        if total_expected == 0 {
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        if total == 0 {
             return Ok(());
         }
 
-        if let Some(ref mut ring) = self.ring {
-            let fd = io_uring::types::Fd(file.as_raw_fd());
-            let mut iovecs: Vec<libc::iovec> = slices
-                .iter()
-                .map(|s| libc::iovec {
-                    iov_base: s.as_ptr() as *mut libc::c_void,
-                    iov_len: s.len(),
-                })
-                .collect();
-            let writev_e = io_uring::opcode::Writev::new(
-                fd,
-                iovecs.as_mut_ptr() as *const _,
-                iovecs.len() as _,
-            )
-            .build()
-            .user_data(1);
+        // Must stay alive until the kernel is done with the request, i.e. past `Broken` handling.
+        let mut iovecs: Vec<libc::iovec> = slices
+            .iter()
+            .map(|s| libc::iovec { iov_base: s.as_ptr() as *mut libc::c_void, iov_len: s.len() })
+            .collect();
 
-            unsafe {
-                if ring.submission().push(&writev_e).is_ok() {
-                    let _ = ring.submit_and_wait(1);
-                    if let Some(cqe) = ring.completion().next() {
-                        let res = cqe.result();
-                        if res >= 0 && res as usize == total_expected {
-                            return Ok(());
-                        }
-                    }
-                }
+        if let Some(ring) = self.ring.as_mut() {
+            match Self::submit_writev(ring, file, &mut iovecs, total) {
+                RingOutcome::Done => return Ok(()),
+                RingOutcome::Failed(e) => return Err(e),
+                RingOutcome::Fallback => {}
+                // Closing the ring discards a request the kernel has not picked up yet, so a
+                // late write into a recycled chunk or fd cannot happen. `iovecs` is still alive.
+                RingOutcome::Broken => self.ring = None,
             }
         }
+        drop(iovecs);
 
-        // Standard POSIX fallback
+        // Plain POSIX path. A short ring write leaves the file offset at 0 (the ring uses an
+        // explicit offset), so rewriting everything from the start is correct, if rare.
         let mut io_slices: Vec<IoSlice<'_>> = slices.iter().map(|s| IoSlice::new(s)).collect();
-        let mut slice_ref = io_slices.as_mut_slice();
-        while !slice_ref.is_empty() {
-            let n = file.write_vectored(slice_ref)?;
+        let mut remaining = io_slices.as_mut_slice();
+        while !remaining.is_empty() {
+            let n = file.write_vectored(remaining)?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "Vectored write wrote 0 bytes",
                 ));
             }
-            IoSlice::advance_slices(&mut slice_ref, n);
+            IoSlice::advance_slices(&mut remaining, n);
         }
         Ok(())
+    }
+
+    fn submit_writev(
+        ring: &mut io_uring::IoUring,
+        file: &File,
+        iovecs: &mut [libc::iovec],
+        total: usize,
+    ) -> RingOutcome {
+        // Leftover completions would be misattributed to this write.
+        if ring.completion().next().is_some() {
+            return RingOutcome::Broken;
+        }
+
+        let entry = io_uring::opcode::Writev::new(
+            io_uring::types::Fd(file.as_raw_fd()),
+            iovecs.as_mut_ptr() as *const _,
+            iovecs.len() as _,
+        )
+        .build()
+        .user_data(WRITEV_TOKEN);
+
+        // SAFETY: `iovecs` and the memory it points to stay valid and unmodified until this
+        // function has seen the completion (below) or the caller has closed the ring.
+        if unsafe { ring.submission().push(&entry) }.is_err() {
+            return RingOutcome::Fallback; // submission queue full: nothing was queued
+        }
+
+        loop {
+            match ring.submit_and_wait(1) {
+                Ok(_) => break,
+                // Interrupted while waiting; the request is already submitted, so just wait again.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // The request may or may not have been consumed: do not trust this ring anymore.
+                Err(_) => return RingOutcome::Broken,
+            }
+        }
+
+        let Some(cqe) = ring.completion().next() else {
+            return RingOutcome::Broken;
+        };
+        if cqe.user_data() != WRITEV_TOKEN {
+            return RingOutcome::Broken;
+        }
+
+        match cqe.result() {
+            n if n >= 0 && n as usize == total => RingOutcome::Done,
+            // Short write: let the POSIX path redo it from the start.
+            n if n >= 0 => RingOutcome::Fallback,
+            n => {
+                let err = std::io::Error::from_raw_os_error(-n);
+                match err.kind() {
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => RingOutcome::Fallback,
+                    _ => RingOutcome::Failed(err),
+                }
+            }
+        }
     }
 }
 
@@ -147,7 +222,7 @@ impl WorkerPool {
                 let mut worker_ring = if enable_io_uring {
                     WorkerRing::try_new(32)
                 } else {
-                    WorkerRing { ring: None }
+                    WorkerRing::disabled()
                 };
 
                 let mut dir_cache: Option<ParentDirCache> = None;
@@ -319,6 +394,7 @@ mod tests {
     use crate::metadata::FileMetadata;
     use crate::task::TaskPayload;
     use std::collections::HashMap;
+    use std::io::Read;
     use tempfile::tempdir;
 
     #[test]
@@ -354,5 +430,62 @@ mod tests {
         assert!(target_file.is_file());
         assert_eq!(std::fs::read(&target_file).unwrap(), b"worker data");
         assert_eq!(chunk_pool.active_checkouts(), 0);
+    }
+
+    /// Distinct slices of uneven sizes, so a dropped, duplicated or reordered one is detected.
+    fn sample_slices() -> Vec<Vec<u8>> {
+        (0..5u8).map(|i| vec![i + 1; 1000 + 4096 * i as usize]).collect()
+    }
+
+    fn check_write(ring: &mut WorkerRing) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vectored");
+        let mut file = File::create(&path).unwrap();
+        let data = sample_slices();
+        let slices: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
+
+        ring.write_vectored(&mut file, &slices).unwrap();
+        drop(file);
+
+        let mut written = Vec::new();
+        File::open(&path).unwrap().read_to_end(&mut written).unwrap();
+        assert_eq!(written, data.concat());
+    }
+
+    #[test]
+    fn vectored_write_through_ring_is_complete() {
+        let mut ring = WorkerRing::try_new(8);
+        // The ring may be unavailable (old kernel, seccomp); the write must work either way.
+        eprintln!("io_uring enabled: {}", ring.is_enabled());
+        check_write(&mut ring);
+        // The ring must stay usable for further writes.
+        check_write(&mut ring);
+    }
+
+    #[test]
+    fn vectored_write_without_ring_is_complete() {
+        check_write(&mut WorkerRing::disabled());
+    }
+
+    #[test]
+    fn empty_vectored_write_is_a_noop() {
+        let dir = tempdir().unwrap();
+        let mut file = File::create(dir.path().join("empty")).unwrap();
+        WorkerRing::try_new(8).write_vectored(&mut file, &[]).unwrap();
+        WorkerRing::try_new(8).write_vectored(&mut file, &[b""]).unwrap();
+    }
+
+    #[test]
+    fn vectored_write_error_is_reported_not_retried_silently() {
+        // A read-only descriptor makes the kernel reject the write (EBADF).
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ro");
+        std::fs::write(&path, b"x").unwrap();
+        let mut file = File::open(&path).unwrap();
+        let slices: Vec<&[u8]> = vec![b"abc", b"def"];
+
+        assert!(WorkerRing::try_new(8).write_vectored(&mut file, &slices).is_err());
+        assert!(WorkerRing::disabled().write_vectored(&mut file, &slices).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
     }
 }
