@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(MemoryBudget::parse_size_str("128M"), Some(128 * 1024 * 1024));
         assert_eq!(MemoryBudget::parse_size_str("256MiB"), Some(256 * 1024 * 1024));
         assert_eq!(MemoryBudget::parse_size_str("2G"), Some(2 * 1024 * 1024 * 1024));
-        assert_eq!(MemoryBudget::parse_size_str("1GiB"), Some(1 * 1024 * 1024 * 1024));
+        assert_eq!(MemoryBudget::parse_size_str("1GiB"), Some(1024 * 1024 * 1024));
         assert_eq!(MemoryBudget::parse_size_str("invalid"), None);
     }
 

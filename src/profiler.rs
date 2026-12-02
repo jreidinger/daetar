@@ -1,8 +1,58 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use crate::cli::IoProfileMode;
+
+/// Splits a `dev_t` into (major, minor) using the kernel's encoding. Minors above 255 and majors
+/// above 4095 do not fit the legacy `(dev >> 8, dev & 0xff)` split.
+pub fn split_dev(dev: u64) -> (u32, u32) {
+    (rustix::fs::major(dev), rustix::fs::minor(dev))
+}
+
+/// Decodes the escapes `/proc/self/mountinfo` uses for whitespace and backslash in paths:
+/// a backslash followed by three octal digits (`\040` is a space). Anything else is kept as is.
+fn unescape_mountinfo(field: &str) -> OsString {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = |b: u8| (b'0'..=b'7').contains(&b);
+        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1..=i + 3].iter().all(|&b| octal(b)) {
+            let value = (bytes[i + 1] - b'0') as u32 * 64 + (bytes[i + 2] - b'0') as u32 * 8 + (bytes[i + 3] - b'0') as u32;
+            if let Ok(byte) = u8::try_from(value) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    OsString::from_vec(out)
+}
+
+/// Filesystem name (as used in `/proc/self/mountinfo`) for a `statfs` magic number, so a mount
+/// found without mountinfo gets the same capability checks as one found with it.
+fn fstype_from_magic(magic: u64) -> &'static str {
+    // Values from linux/magic.h; 32-bit magics may arrive sign-extended.
+    match magic & 0xffff_ffff {
+        0xEF53 => "ext4", // ext2/3/4 share the magic and the capabilities we care about
+        0x5846_5342 => "xfs",
+        0x9123_683E => "btrfs",
+        0x0102_1994 => "tmpfs",
+        0xF2F5_2010 => "f2fs",
+        0x4d44 => "vfat",
+        0x2011_BAB0 => "exfat",
+        0x9660 => "iso9660",
+        0x1501_3346 => "udf",
+        0x6969 => "nfs",
+        0xFF53_4D42 => "cifs",
+        0xFE53_4D42 => "smb3",
+        0x794c_7630 => "overlay",
+        _ => "unknown",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountIoProfile {
@@ -39,13 +89,17 @@ impl MountEntry {
             }
         };
 
+        let fstype = rustix::fs::statfs(path)
+            .map(|st| fstype_from_magic(st.f_type as u64))
+            .unwrap_or("unknown");
+
         Self {
             mount_point: path.to_path_buf(),
-            fstype: "detected".to_string(),
+            fstype: fstype.to_string(),
             major_minor,
-            supports_symlinks: true,
-            supports_ownership: true,
-            supports_fallocate: profile != MountIoProfile::Sequential,
+            supports_symlinks: MountTable::check_symlink_support(fstype),
+            supports_ownership: MountTable::check_ownership_support(fstype),
+            supports_fallocate: MountTable::check_fallocate_support(fstype) && profile != MountIoProfile::Sequential,
             io_profile: profile,
         }
     }
@@ -53,9 +107,7 @@ impl MountEntry {
     fn inspect_path_device(path: &Path) -> ((u32, u32), Option<bool>) {
         use std::os::unix::fs::MetadataExt;
         if let Ok(stat) = std::fs::metadata(path) {
-            let dev = stat.dev();
-            let major = libc::major(dev) as u32;
-            let minor = libc::minor(dev) as u32;
+            let (major, minor) = split_dev(stat.dev());
             let rot = MountTable::detect_rotational(major, minor);
             return ((major, minor), rot);
         }
@@ -80,14 +132,15 @@ impl MountTable {
             });
         }
 
-        let file = File::open(mountinfo_path)?;
-        let reader = BufReader::new(file);
-        let mut lines = Vec::new();
-        for line in reader.lines() {
-            lines.push(line?);
-        }
+        let lines = Self::mountinfo_lines(&std::fs::read(mountinfo_path)?);
 
         Ok(Self::parse_mountinfo_lines(&lines, target_root, cli_profile))
+    }
+
+    /// Splits raw mountinfo bytes into lines. A mount whose path is not valid UTF-8 must not make
+    /// discovery fail, so such lines are decoded lossily (that mount then simply never matches).
+    fn mountinfo_lines(bytes: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(bytes).lines().map(str::to_owned).collect()
     }
 
     /// Parses lines from `/proc/self/mountinfo`
@@ -157,7 +210,7 @@ impl MountTable {
         }
 
         let major_minor_str = parts[2];
-        let mount_point = PathBuf::from(parts[4]);
+        let mount_point = PathBuf::from(unescape_mountinfo(parts[4]));
 
         // Find separator '-'
         let sep_pos = parts.iter().position(|&p| p == "-")?;
@@ -281,9 +334,7 @@ impl MountTable {
                 let path = Path::new(bf_str.trim());
                 if let Ok(stat) = std::fs::metadata(path) {
                     use std::os::unix::fs::MetadataExt;
-                    let dev = stat.dev();
-                    let host_major = (dev >> 8) as u32;
-                    let host_minor = (dev & 0xff) as u32;
+                    let (host_major, host_minor) = split_dev(stat.dev());
                     if (host_major, host_minor) != (major, minor) {
                         if let Some(rot) = Self::detect_rotational(host_major, host_minor) {
                             return Some(rot);
@@ -397,5 +448,80 @@ mod tests {
         assert_eq!(route.mount_point, PathBuf::from("/data-fast"));
         assert_eq!(route.io_profile, MountIoProfile::Sequential);
         assert!(table.has_rotational_mount());
+    }
+
+    #[test]
+    fn test_split_dev_handles_large_minors_and_majors() {
+        use rustix::fs::makedev;
+        assert_eq!(split_dev(makedev(259, 2)), (259, 2)); // nvme
+        // Loop devices above loop255 and big-major devices broke the old `>> 8` / `& 0xff` split.
+        assert_eq!(split_dev(makedev(7, 300)), (7, 300));
+        assert_eq!(split_dev(makedev(5000, 70000)), (5000, 70000));
+    }
+
+    #[test]
+    fn test_unescape_mountinfo() {
+        let un = |s: &str| unescape_mountinfo(s).to_string_lossy().into_owned();
+        assert_eq!(un("/mnt/my\\040target"), "/mnt/my target");
+        assert_eq!(un("/a\\011b\\012c"), "/a\tb\nc");
+        assert_eq!(un("/back\\134slash"), "/back\\slash");
+        assert_eq!(un("/plain"), "/plain");
+        // Not an escape: too short, non-octal, or out of byte range (\777 = 511).
+        assert_eq!(un("/x\\04"), "/x\\04");
+        assert_eq!(un("/x\\089"), "/x\\089");
+        assert_eq!(un("/x\\777"), "/x\\777");
+        assert_eq!(un("trailing\\"), "trailing\\");
+    }
+
+    #[test]
+    fn test_mount_point_with_escaped_space_is_routed() {
+        let lines = vec![
+            "21 1 8:0 / /mnt/my\\040target rw - ext4 /dev/sda rw".to_string(),
+            "22 21 8:1 / /mnt/my\\040target/boot\\040dir rw - vfat /dev/sda1 rw".to_string(),
+        ];
+        let target = Path::new("/mnt/my target");
+        let table = MountTable::parse_mountinfo_lines(&lines, target, IoProfileMode::Parallel);
+
+        assert_eq!(table.entries.len(), 2);
+        assert_eq!(table.default_entry.mount_point, PathBuf::from("/mnt/my target"));
+        let boot = table.route(Path::new("/mnt/my target/boot dir/vmlinuz"));
+        assert_eq!(boot.fstype, "vfat");
+        assert!(!boot.supports_symlinks);
+    }
+
+    #[test]
+    fn test_invalid_utf8_in_mountinfo_does_not_break_discovery() {
+        let mut raw = b"21 1 8:0 / /mnt/target rw - ext4 /dev/sda rw\n".to_vec();
+        raw.extend_from_slice(b"22 21 8:1 / /mnt/target/\xff\xfe rw - vfat /dev/sda1 rw\n");
+        raw.extend_from_slice(b"23 21 8:2 / /mnt/target/ok rw - xfs /dev/sda2 rw\n");
+
+        let lines = MountTable::mountinfo_lines(&raw);
+        assert_eq!(lines.len(), 3);
+
+        let table = MountTable::parse_mountinfo_lines(&lines, Path::new("/mnt/target"), IoProfileMode::Parallel);
+        assert_eq!(table.route(Path::new("/mnt/target/ok/f")).fstype, "xfs");
+        assert_eq!(table.route(Path::new("/mnt/target/other")).fstype, "ext4");
+    }
+
+    #[test]
+    fn test_fstype_from_statfs_magic() {
+        assert_eq!(fstype_from_magic(0xEF53), "ext4");
+        assert_eq!(fstype_from_magic(0x5846_5342), "xfs");
+        assert_eq!(fstype_from_magic(0x9123_683E), "btrfs");
+        assert_eq!(fstype_from_magic(0x4d44), "vfat");
+        assert_eq!(fstype_from_magic(0x6969), "nfs");
+        // A 32-bit magic delivered sign-extended must still be recognized.
+        assert_eq!(fstype_from_magic(0xFFFF_FFFF_F2F5_2010), "f2fs");
+        assert_eq!(fstype_from_magic(0xdead), "unknown");
+    }
+
+    #[test]
+    fn test_default_entry_capabilities_follow_its_fstype() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = MountEntry::default_for_path(dir.path(), IoProfileMode::Parallel);
+        assert_ne!(entry.fstype, "detected");
+        assert_eq!(entry.supports_symlinks, MountTable::check_symlink_support(&entry.fstype));
+        assert_eq!(entry.supports_ownership, MountTable::check_ownership_support(&entry.fstype));
+        assert_eq!(entry.supports_fallocate, MountTable::check_fallocate_support(&entry.fstype));
     }
 }
