@@ -70,7 +70,6 @@ pub enum MountIoProfile {
 pub struct MountEntry {
     pub mount_point: PathBuf,
     pub fstype: String,
-    pub major_minor: (u32, u32),
     pub supports_symlinks: bool,
     /// False where POSIX ownership/permission changes are refused or meaningless (FAT, network
     /// filesystems); permission errors on such mounts are not extraction failures.
@@ -81,7 +80,7 @@ pub struct MountEntry {
 
 impl MountEntry {
     pub fn default_for_path(path: &Path, cli_profile: IoProfileMode) -> Self {
-        let (major_minor, rotational) = Self::inspect_path_device(path);
+        let (_major_minor, rotational) = Self::inspect_path_device(path);
 
         let profile = match cli_profile {
             IoProfileMode::Parallel => MountIoProfile::Parallel,
@@ -102,7 +101,6 @@ impl MountEntry {
         Self {
             mount_point: path.to_path_buf(),
             fstype: fstype.to_string(),
-            major_minor,
             supports_symlinks: MountTable::check_symlink_support(fstype),
             supports_ownership: MountTable::check_ownership_support(fstype),
             supports_fallocate: MountTable::check_fallocate_support(fstype)
@@ -284,7 +282,6 @@ impl MountTable {
         Some(MountEntry {
             mount_point,
             fstype,
-            major_minor,
             supports_symlinks,
             supports_ownership,
             supports_fallocate,

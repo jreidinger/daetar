@@ -1,4 +1,4 @@
-use crossbeam_channel::Sender;
+use crossbeam_channel::{bounded, Sender};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -8,18 +8,50 @@ use crate::error::{Error, Result};
 use crate::memory::MemoryBudget;
 use crate::profiler::MountIoProfile;
 use crate::rootfs::RootDir;
-use crate::stats::OpCounters;
+use crate::stats::{OpCounters, WorkerStats};
 use crate::task::ExtractTask;
 use crate::worker::WorkerPool;
 use crate::worker_plan::WorkerPlan;
 
-pub fn hash_directory(parent: &Path, num_workers: usize) -> usize {
-    if num_workers <= 1 {
-        return 0;
+struct WorkerInFlight {
+    hashes: Vec<u64>,
+    cursor: usize,
+    capacity: usize,
+}
+
+impl WorkerInFlight {
+    fn new(capacity: usize) -> Self {
+        Self {
+            hashes: Vec::with_capacity(capacity),
+            cursor: 0,
+            capacity,
+        }
     }
-    let mut hasher = DefaultHasher::new();
-    parent.hash(&mut hasher);
-    (hasher.finish() as usize) % num_workers
+
+    fn record(&mut self, path_hash: u64) {
+        if self.hashes.len() < self.capacity {
+            self.hashes.push(path_hash);
+        } else {
+            self.hashes[self.cursor] = path_hash;
+            self.cursor = (self.cursor + 1) % self.capacity;
+        }
+    }
+
+    fn contains(&self, path_hash: u64) -> bool {
+        self.hashes.contains(&path_hash)
+    }
+
+    fn clear(&mut self) {
+        self.hashes.clear();
+        self.cursor = 0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub profile: MountIoProfile,
+    pub worker_index: usize,
+    pub path_hash: u64,
 }
 
 pub struct Workers {
@@ -27,6 +59,8 @@ pub struct Workers {
     rotary_pool: Option<WorkerPool>,
     pub parallel_txs: Vec<Sender<ExtractTask>>,
     pub rotary_txs: Option<Vec<Sender<ExtractTask>>>,
+    parallel_in_flight: Vec<WorkerInFlight>,
+    rotary_in_flight: Option<Vec<WorkerInFlight>>,
 }
 
 impl Workers {
@@ -58,11 +92,27 @@ impl Workers {
             (None, None)
         };
 
+        let parallel_in_flight = (0..plan.parallel)
+            .map(|_| WorkerInFlight::new(budget.parallel_channel_depth + 1))
+            .collect();
+
+        let rotary_in_flight = if plan.rotary > 0 {
+            Some(
+                (0..plan.rotary)
+                    .map(|_| WorkerInFlight::new(budget.rotary_channel_depth + 1))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
         Self {
             parallel_pool: Some(parallel_pool),
             rotary_pool,
             parallel_txs,
             rotary_txs,
+            parallel_in_flight,
+            rotary_in_flight,
         }
     }
 
@@ -90,20 +140,46 @@ impl Workers {
         }
     }
 
-    /// Selects a worker channel based on mount profile and directory-affinity hashing.
-    pub fn sender_for(&self, profile: MountIoProfile, dest_path: &Path) -> &Sender<ExtractTask> {
-        match profile {
-            MountIoProfile::Sequential => {
-                let txs = self.rotary_txs.as_ref().unwrap_or(&self.parallel_txs);
-                let parent = dest_path.parent().unwrap_or(dest_path);
-                let idx = hash_directory(parent, txs.len());
-                &txs[idx]
+    /// Computes routing information and path hashes for `dest_path`, computing the parent hash
+    /// (for the owner worker) and the full-path hash (for the in-flight ring) with two hashes per dispatched entry.
+    pub fn route_for(&self, profile: MountIoProfile, dest_path: &Path) -> Route {
+        let parent = dest_path.parent().unwrap_or(dest_path);
+
+        let mut parent_hasher = DefaultHasher::new();
+        parent.hash(&mut parent_hasher);
+        let parent_hash = parent_hasher.finish() as usize;
+
+        let mut path_hasher = DefaultHasher::new();
+        dest_path.hash(&mut path_hasher);
+        let path_hash = path_hasher.finish();
+
+        let (prof, worker_index) = match profile {
+            MountIoProfile::Sequential if self.rotary_txs.is_some() => {
+                let num = self.rotary_txs.as_ref().unwrap().len();
+                let idx = if num <= 1 { 0 } else { parent_hash % num };
+                (MountIoProfile::Sequential, idx)
             }
-            MountIoProfile::Parallel => {
-                let parent = dest_path.parent().unwrap_or(dest_path);
-                let idx = hash_directory(parent, self.parallel_txs.len());
-                &self.parallel_txs[idx]
+            _ => {
+                let num = self.parallel_txs.len();
+                let idx = if num <= 1 { 0 } else { parent_hash % num };
+                (MountIoProfile::Parallel, idx)
             }
+        };
+
+        Route {
+            profile: prof,
+            worker_index,
+            path_hash,
+        }
+    }
+
+    /// Selects a worker channel based on precomputed route.
+    pub fn sender(&self, route: &Route) -> &Sender<ExtractTask> {
+        match route.profile {
+            MountIoProfile::Sequential if self.rotary_txs.is_some() => {
+                &self.rotary_txs.as_ref().unwrap()[route.worker_index]
+            }
+            _ => &self.parallel_txs[route.worker_index],
         }
     }
 
@@ -118,19 +194,76 @@ impl Workers {
         }
     }
 
-    /// Drops senders and drains all worker threads to completion, returning the first error if any.
-    pub fn finish(mut self) -> Result<()> {
+    /// Records that a task has been queued to its owner worker using precomputed route.
+    pub fn record_in_flight(&mut self, route: &Route) {
+        match route.profile {
+            MountIoProfile::Sequential => {
+                if let Some(ref mut rings) = self.rotary_in_flight {
+                    rings[route.worker_index].record(route.path_hash);
+                }
+            }
+            MountIoProfile::Parallel => {
+                self.parallel_in_flight[route.worker_index].record(route.path_hash);
+            }
+        }
+    }
+
+    /// Checks if a task targeting `route.path_hash` might still be pending in its owner worker's queue.
+    pub fn is_in_flight(&self, route: &Route) -> bool {
+        match route.profile {
+            MountIoProfile::Sequential => {
+                if let Some(ref rings) = self.rotary_in_flight {
+                    rings[route.worker_index].contains(route.path_hash)
+                } else {
+                    false
+                }
+            }
+            MountIoProfile::Parallel => {
+                self.parallel_in_flight[route.worker_index].contains(route.path_hash)
+            }
+        }
+    }
+
+    /// Clears the in-flight ring for the worker in `route` after an ordering sync.
+    pub fn clear_in_flight(&mut self, route: &Route) {
+        match route.profile {
+            MountIoProfile::Sequential => {
+                if let Some(ref mut rings) = self.rotary_in_flight {
+                    rings[route.worker_index].clear();
+                }
+            }
+            MountIoProfile::Parallel => {
+                self.parallel_in_flight[route.worker_index].clear();
+            }
+        }
+    }
+
+    /// Flushes the worker responsible for `route`, ensuring all previously queued tasks complete.
+    pub fn sync_for(&self, route: &Route) -> Result<()> {
+        let tx = self.sender(route);
+        let (ack_tx, ack_rx) = bounded(1);
+        tx.send(ExtractTask::Sync(ack_tx))
+            .map_err(|_| self.resolve(Error::WorkerDisconnected))?;
+        ack_rx
+            .recv()
+            .map_err(|_| self.resolve(Error::WorkerDisconnected))?;
+        Ok(())
+    }
+
+    /// Drops senders and drains all worker threads to completion, returning per-worker statistics and the first error if any.
+    pub fn finish(mut self) -> Result<Vec<WorkerStats>> {
         self.parallel_txs.clear();
         self.rotary_txs = None;
 
+        let mut reports = Vec::new();
         // If the parallel pool fails, the rotary pool is joined by Drop and its error is discarded.
         if let Some(pool) = self.parallel_pool.take() {
-            pool.drain()?;
+            reports.extend(pool.drain()?);
         }
         if let Some(pool) = self.rotary_pool.take() {
-            pool.drain()?;
+            reports.extend(pool.drain()?);
         }
-        Ok(())
+        Ok(reports)
     }
 }
 
@@ -158,12 +291,27 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_hash_directory() {
-        assert_eq!(hash_directory(Path::new("usr/bin"), 1), 0);
-        let h1 = hash_directory(Path::new("usr/bin"), 4);
-        let h2 = hash_directory(Path::new("usr/bin"), 4);
-        assert_eq!(h1, h2);
-        assert!(h1 < 4);
+    fn test_route_for_directory_affinity() {
+        let dir = tempdir().unwrap();
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
+        let ops = Arc::new(OpCounters::default());
+        let budget = MemoryBudget::from_budget_bytes(32 * 1024 * 1024);
+        let plan = WorkerPlan {
+            parallel: 4,
+            rotary: 0,
+        };
+        let workers = Workers::spawn(&plan, &budget, &root, &ops);
+
+        let r1 = workers.route_for(MountIoProfile::Parallel, Path::new("usr/bin/cat"));
+        let r2 = workers.route_for(MountIoProfile::Parallel, Path::new("usr/bin/ls"));
+        assert_eq!(
+            r1.worker_index, r2.worker_index,
+            "files in same parent must share worker index"
+        );
+        assert_ne!(
+            r1.path_hash, r2.path_hash,
+            "distinct files must have distinct path hashes"
+        );
     }
 
     #[test]
@@ -186,8 +334,9 @@ mod tests {
         let seq_big = workers.big_file_sender(MountIoProfile::Sequential);
         assert!(seq_big.same_channel(&workers.rotary_txs.as_ref().unwrap()[0]));
 
-        // sender_for picks rotary for Sequential and parallel for Parallel
-        let s_seq = workers.sender_for(MountIoProfile::Sequential, Path::new("a/b.txt"));
+        // sender picks rotary for Sequential and parallel for Parallel
+        let r_seq = workers.route_for(MountIoProfile::Sequential, Path::new("a/b.txt"));
+        let s_seq = workers.sender(&r_seq);
         assert!(workers
             .rotary_txs
             .as_ref()
@@ -195,7 +344,8 @@ mod tests {
             .iter()
             .any(|tx| tx.same_channel(s_seq)));
 
-        let s_par = workers.sender_for(MountIoProfile::Parallel, Path::new("a/b.txt"));
+        let r_par = workers.route_for(MountIoProfile::Parallel, Path::new("a/b.txt"));
+        let s_par = workers.sender(&r_par);
         assert!(workers.parallel_txs.iter().any(|tx| tx.same_channel(s_par)));
 
         // resolve returns untouched error for non-disconnected errors

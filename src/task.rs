@@ -3,7 +3,7 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use crate::buffer_pool::Chunk;
-use crate::metadata::FileMetadata;
+use crate::metadata::{FileMetadata, NodeMetadata};
 
 #[derive(Debug)]
 pub enum TaskPayload {
@@ -35,4 +35,12 @@ pub enum ExtractTask {
         dest_path: PathBuf,
         metadata: FileMetadata,
     },
+    /// Symlink creation and metadata in directory FIFO order
+    Symlink {
+        dest_path: PathBuf,
+        target: PathBuf,
+        metadata: NodeMetadata,
+    },
+    /// Synchronization barrier to drain a worker before replacing an entry with a directory, special node, or large file
+    Sync(crossbeam_channel::Sender<()>),
 }

@@ -14,6 +14,7 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const CHUNK_SIZE: usize = 64 * 1024; // 64 KiB
 
@@ -87,6 +88,27 @@ impl ChunkPool {
             id,
             len: 0,
         }
+    }
+
+    /// Attempts to check out a chunk immediately without blocking.
+    pub fn try_checkout(self: &Arc<Self>) -> Option<Chunk> {
+        let id = self.free_receiver.try_recv().ok()?;
+        self.active_checkouts.fetch_add(1, Ordering::Relaxed);
+        Some(Chunk {
+            pool: Arc::clone(self),
+            id,
+            len: 0,
+        })
+    }
+
+    /// Checks out a chunk, timing any wait duration if the free list is exhausted.
+    pub fn timed_checkout(self: &Arc<Self>) -> (Chunk, Duration) {
+        if let Some(chunk) = self.try_checkout() {
+            return (chunk, Duration::ZERO);
+        }
+        let start = Instant::now();
+        let chunk = self.checkout();
+        (chunk, start.elapsed())
     }
 
     pub fn chunk_count(&self) -> usize {
@@ -304,5 +326,31 @@ mod tests {
     #[should_panic(expected = "chunk_count must be in 1..=65536")]
     fn too_many_chunks_is_rejected() {
         ChunkPool::new(65537, 1);
+    }
+
+    #[test]
+    fn timed_checkout_non_blocking_reports_zero() {
+        let pool = ChunkPool::new(2, 64);
+        let (_chunk, wait) = pool.timed_checkout();
+        assert_eq!(wait, Duration::ZERO);
+    }
+
+    #[test]
+    fn timed_checkout_blocks_and_measures_duration() {
+        let pool = ChunkPool::new(1, 64);
+        let held = pool.checkout();
+
+        let pool_clone = Arc::clone(&pool);
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+
+        let (_chunk, wait) = pool_clone.timed_checkout();
+        helper.join().unwrap();
+        assert!(
+            wait >= Duration::from_millis(40),
+            "timed checkout should measure blocked time, got {wait:?}"
+        );
     }
 }

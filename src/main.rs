@@ -26,14 +26,17 @@ fn main() -> ExitCode {
 
     let mut cli = Cli::parse();
     let mut stats = ExtractionStats::new();
+    let meter = std::sync::Arc::new(daetar::stats::InputMeter::new());
+    stats.input_meter = Some(std::sync::Arc::clone(&meter));
 
     let setup_start = Instant::now();
 
     // Verify target directory exists or can be created
     if let Err(e) = std::fs::create_dir_all(&cli.target) {
         eprintln!(
-            "daetar: failed to create target directory '{:?}': {}",
-            cli.target, e
+            "daetar: failed to create target directory '{}': {}",
+            cli.target.display(),
+            e
         );
         return ExitCode::FAILURE;
     }
@@ -48,7 +51,7 @@ fn main() -> ExitCode {
         Ok(b) => b,
         Err(e) => {
             eprintln!("daetar: invalid memory configuration: {}", e);
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     };
 
@@ -69,7 +72,8 @@ fn main() -> ExitCode {
         eprintln!("daetar: reading tar archive from stdin (press Ctrl-D to end, or pipe an archive: 'cat archive.tar | daetar --target /mnt')...");
     }
 
-    let buffered_stdin = std::io::BufReader::with_capacity(2 * 1024 * 1024, stdin.lock());
+    let metered_stdin = daetar::stats::MeteredReader::new(stdin.lock(), meter);
+    let buffered_stdin = std::io::BufReader::with_capacity(2 * 1024 * 1024, metered_stdin);
     let extractor = Extractor::new(&cli, &budget, &mount_table, stats);
     match extractor.extract(buffered_stdin) {
         Ok(final_stats) => {

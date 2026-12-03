@@ -35,12 +35,19 @@ impl MemoryBudget {
         let budget_bytes = if cli_limit.eq_ignore_ascii_case("auto") {
             Self::detect_auto_budget(Path::new("/proc/meminfo"))?
         } else {
-            Self::parse_size_str(cli_limit).ok_or_else(|| {
+            let bytes = Self::parse_size_str(cli_limit).ok_or_else(|| {
                 Error::InvalidArgument(format!(
                     "Invalid memory limit format: '{}'. Examples: '128M', '1G', 'auto'",
                     cli_limit
                 ))
-            })?
+            })?;
+            if bytes < MIN_MEMORY_FLOOR_BYTES {
+                return Err(Error::InvalidArgument(format!(
+                    "Memory limit '{}' is below minimum required floor of 32 MiB",
+                    cli_limit
+                )));
+            }
+            bytes
         };
 
         Ok(Self::from_budget_bytes(budget_bytes))

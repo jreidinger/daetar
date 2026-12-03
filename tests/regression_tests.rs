@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use common::{extract, test_cli, TarBuilder};
 use daetar::buffer_pool::ChunkPool;
+use daetar::cli::{Cli, FatSymlinkPolicy, IoProfileMode};
 use daetar::extractor::Extractor;
 use daetar::memory::MemoryBudget;
 use daetar::metadata::FileMetadata;
@@ -178,4 +179,229 @@ fn mid_stream_failure_cleans_up_workers_and_chunks() {
     let outside_path = target.path().parent().unwrap().join("evil.txt");
     assert!(!outside_path.exists());
     assert!(!target.path().join("never_reached.txt").exists());
+}
+
+#[test]
+fn test_invalid_checksum_header_field_is_rejected() {
+    let target = tempdir().unwrap();
+    let mut tar = TarBuilder::new()
+        .file("first.txt", b"ok", 0o644)
+        .file("corrupt.txt", b"payload", 0o644)
+        .build();
+
+    // Corrupt checksum of corrupt.txt
+    if let Some(pos) = tar.windows(11).position(|w| w == b"corrupt.txt") {
+        let header_start = (pos / 512) * 512;
+        tar[header_start + 148..header_start + 156].copy_from_slice(b"999999\0 ");
+    }
+
+    let err = extract(target.path(), tar).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("corrupt.txt") || msg.contains("checksum") || msg.contains("header"),
+        "error should name entry or indicate header error: {msg}"
+    );
+    assert!(target.path().join("first.txt").exists());
+    assert!(!target.path().join("corrupt.txt").exists());
+}
+
+#[test]
+fn test_truncated_archives_fail_cleanly() {
+    // 1. Truncated halfway through a small file
+    let target1 = tempdir().unwrap();
+    let tar1 = TarBuilder::new()
+        .file("good.txt", b"good content", 0o644)
+        .file("truncated.txt", &[0xAAu8; 1024], 0o644)
+        .file("unreached.txt", b"unreached", 0o644)
+        .build();
+    // Cut 500 bytes into truncated.txt payload
+    let cut_pos = 512 + 512 + 500; // 512 (good header) + 512 (good body) + 512 (trunc header) + 500
+    let truncated_tar = tar1[..cut_pos].to_vec();
+    let err1 = extract(target1.path(), truncated_tar).unwrap_err();
+    assert!(
+        matches!(
+            err1.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+        ),
+        "kind was {:?}",
+        err1.kind()
+    );
+    assert!(target1.path().join("good.txt").exists());
+    assert!(!target1.path().join("unreached.txt").exists());
+
+    // 2. Truncated halfway through a 512-byte header block
+    let target2 = tempdir().unwrap();
+    let tar2 = TarBuilder::new()
+        .file("good.txt", b"good", 0o644)
+        .file("bad.txt", b"bad", 0o644)
+        .build();
+    let cut_header = 512 + 512 + 250; // halfway through bad.txt header
+    let err2 = extract(target2.path(), tar2[..cut_header].to_vec()).unwrap_err();
+    assert!(
+        matches!(
+            err2.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+        ),
+        "kind was {:?}",
+        err2.kind()
+    );
+    assert!(target2.path().join("good.txt").exists());
+    assert!(!target2.path().join("bad.txt").exists());
+}
+
+#[test]
+fn test_declared_size_exceeding_stream_eof() {
+    let target = tempdir().unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_size(10 * 1024 * 1024); // Declared: 10 MiB
+    h.set_mode(0o644);
+    h.set_cksum();
+    // Only write 64 KiB of data instead of 10 MiB
+    let short_data = vec![0x55u8; 64 * 1024];
+    builder
+        .append_data(&mut h, "declared_big.bin", std::io::Cursor::new(short_data))
+        .unwrap();
+
+    let tar_bytes = builder.into_inner().unwrap();
+    let err = extract(target.path(), tar_bytes).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn test_random_garbage_at_front_rejected() {
+    let target = tempdir().unwrap();
+    let garbage = vec![0xFEu8; 512];
+    let err = extract(target.path(), garbage).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let msg = err.to_string();
+    assert!(
+        msg.len() <= 300,
+        "error message should remain bounded: {msg}"
+    );
+}
+
+#[test]
+fn test_clean_trailing_zero_blocks_vs_abrupt_eof() {
+    let content = b"file content without trailing zero blocks";
+
+    // 1. Clean archive with trailing 1024 zero bytes
+    let target_clean = tempdir().unwrap();
+    let tar_clean = TarBuilder::new().file("clean.txt", content, 0o644).build();
+    let stats_clean = extract(target_clean.path(), tar_clean).unwrap();
+    assert_eq!(stats_clean.small_files_count, 1);
+    assert_eq!(
+        std::fs::read(target_clean.path().join("clean.txt")).unwrap(),
+        content
+    );
+
+    // 2. Abrupt archive ending immediately after file data block (no trailing zeros)
+    let target_abrupt = tempdir().unwrap();
+    let tar_abrupt = TarBuilder::new().file("abrupt.txt", content, 0o644).build()[..1024].to_vec(); // 512 header + 512 padded data
+    let stats_abrupt = extract(target_abrupt.path(), tar_abrupt).unwrap();
+    assert_eq!(stats_abrupt.small_files_count, 1);
+    assert_eq!(
+        std::fs::read(target_abrupt.path().join("abrupt.txt")).unwrap(),
+        content
+    );
+}
+
+#[test]
+fn test_archive_fuzz_mutation() {
+    fn xorshift(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    let base_tar = TarBuilder::new()
+        .file("f1.txt", b"hello world 1", 0o644)
+        .file("f2.txt", &[0x42; 2048], 0o644)
+        .dir("sub", 0o755)
+        .file("sub/f3.txt", b"nested", 0o644)
+        .build();
+
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+
+    for iter in 0..200 {
+        let mut mutated = base_tar.clone();
+        let flips = (xorshift(&mut seed) % 5) + 1;
+        for _ in 0..flips {
+            let pos = (xorshift(&mut seed) as usize) % mutated.len();
+            let val = (xorshift(&mut seed) & 0xFF) as u8;
+            mutated[pos] ^= val;
+        }
+
+        let target = tempdir().unwrap();
+        let target_path = target.path().to_path_buf();
+        let current_seed = seed;
+
+        let handle = std::thread::spawn(move || extract(&target_path, mutated));
+
+        // Join with timeout to ensure no hangs
+        let start = std::time::Instant::now();
+        while !handle.is_finished() {
+            if start.elapsed() > std::time::Duration::from_secs(2) {
+                panic!("mutation test timed out at iteration {iter} with seed {current_seed:#x}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let res = handle.join().expect("extraction thread must not panic");
+        // Must never escape root
+        let outside_file = target.path().parent().unwrap().join("escaped.txt");
+        assert!(!outside_file.exists());
+        let _ = res;
+    }
+}
+
+#[test]
+fn test_stress_many_files_in_directories() {
+    let mut builder = TarBuilder::new();
+    for d in 0..50 {
+        let dir_name = format!("stress_dir_{d:02}");
+        builder = builder.dir(&dir_name, 0o755);
+        for f in 0..40 {
+            let content = format!("content_{d}_{f}\n").into_bytes();
+            builder = builder.file(&format!("{dir_name}/f_{f}.txt"), &content, 0o644);
+        }
+    }
+    let tar_bytes = builder.build();
+
+    // Test with 8 workers and 1 worker, repeated into fresh targets
+    for &workers in &[Some(8), Some(1)] {
+        for repeat in 0..2 {
+            let target = tempdir().unwrap();
+            let cli = Cli {
+                target: target.path().to_path_buf(),
+                fat_symlinks: FatSymlinkPolicy::Error,
+                memory_limit: "auto".to_string(),
+                workers,
+                io_profile: IoProfileMode::Auto,
+                stats: false,
+            };
+            let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+            let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
+            let stats = Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+                .extract(std::io::Cursor::new(tar_bytes.clone()))
+                .unwrap();
+
+            assert_eq!(
+                stats.small_files_count, 2000,
+                "all 2000 files extracted on repeat {repeat}"
+            );
+            assert_eq!(
+                std::fs::read(target.path().join("stress_dir_00/f_0.txt")).unwrap(),
+                b"content_0_0\n"
+            );
+            assert_eq!(
+                std::fs::read(target.path().join("stress_dir_49/f_39.txt")).unwrap(),
+                b"content_49_39\n"
+            );
+        }
+    }
 }

@@ -33,8 +33,18 @@ pub fn finalize(
 
     // Phase 2 Finalization: Drain worker pool and join threads
     let drain_start = Instant::now();
-    workers.finish()?;
+    let reports = workers.finish()?;
     stats.drain_duration = drain_start.elapsed();
+
+    stats.bytes_written =
+        reports.iter().map(|w| w.bytes_written).sum::<u64>() + stats.large_files_bytes;
+    stats.symlinks_count = reports.iter().map(|w| w.symlinks_created).sum::<u64>();
+    stats.worker_reports = reports;
+
+    if let Some(ref meter) = stats.input_meter {
+        stats.bytes_read = meter.bytes();
+        stats.upstream_starvation_duration = meter.wait_duration();
+    }
 
     // Phase 2.5 Finalization: Resolve deferred hard links
     for (link_path, target_path) in deferred.hard_links {

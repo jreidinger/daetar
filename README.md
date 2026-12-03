@@ -84,7 +84,15 @@ zstd -d -c -T0 microos.tar.zst | daetar --target /mnt/target --fat-symlinks copy
 podman export my-container | daetar --target /var/lib/containers/chroot --stats
 ```
 
-### Example Telemetry Output (`--stats`)
+### Command-Line Options
+* `--target <PATH>`: Destination directory where the tar archive will be extracted (required).
+* `--memory-limit <SIZE>`: Memory ceiling (e.g. `128M`, `1G`, or `auto`). Minimum allowed limit is 32 MiB. Explicit values below 32 MiB or invalid formats produce a CLI usage error (exit code 2); `auto` clamps to the 32 MiB floor.
+* `--fat-symlinks <MODE>`: FAT32 symlink emulation policy (`copy`, `warn`, `skip`, or `error`).
+* `--workers <N>`: Explicit override of worker thread pool size.
+* `--io-profile <MODE>`: Storage I/O concurrency profile (`auto`, `parallel`, or `sequential`).
+* `--stats`: Print detailed extraction performance telemetry to `stderr` upon completion.
+
+### Example Telemetry Output (`--stats`, illustrative sample)
 ```text
 === Daetar Extraction Statistics ===
 Target Root:            /mnt/target
@@ -101,26 +109,37 @@ Phase Durations:
   Total Elapsed:        4.013495265s
 
 Payload Breakdown:
-  Small Files (< 16.0MB):  64972 files (2665.17 MB, 1053.0 MB/s, 66.1%)
+  Small Files (< 16.0MB):  64972 files (2665.17 MB, 66.1%)
   Large Files (>= 16.0MB): 25 files (1366.16 MB, 1041.0 MB/s, 33.9%)
   Directories:          16049 created
-  Symlinks:             24488 (0 resolved to FAT)
+  Symlinks:             24488 created (0 resolved to FAT)
   Total Extracted:      4031.33 MB (1004.4 MB/s effective)
 
 Pipeline Diagnostics:
-  Backpressure Stall:   0ns (0.0% of stream time - storage limited)
-  Upstream Starvation:  0ns (0.0% of stream time - decompressor limited)
+  Waiting for input:    350.21ms (9.1% of stream time - upstream / pipe)
+  Waiting for storage:  12.45ms (0.3% of stream time - backpressure)
 
-Operation & Syscall Counters:
+Worker Concurrency & Distribution:
+  Files per Worker:     min 10750, median 10830, max 10920 (imbalance: 1.01x)
+  Write Backend:        3200 io_uring, 61772 POSIX (single-chunk files always use POSIX)
+  Parent Dir Cache:     Reader: 48920 hits / 16052 misses; Workers: 52100 hits / 12872 misses
+
+Ordering Synchronization:
+  Ordering Barriers:    0 (0ns)
+
+Operation & Syscall Counters (attempted):
   Files Created:        64997 (64997 direct O_CREAT|O_EXCL, 0 retried)
-  Write Calls:          64850
-  fchown Calls:         81 (64916 skipped for root:root)
-  fchmod Calls:         89 (64908 skipped for standard modes)
-  fsetxattr Calls:      5
-  futimens Calls:       64997
+  Write Operations:     64997
+  fchown Attempted:     81 (64916 skipped for root:root)
+  fchmod Attempted:     89 (64908 skipped for standard modes)
+  fsetxattr Attempted:  5
+  futimens Attempted:   64997
   Hard Links Created:   7437
 ====================================
 ```
+
+### Ordering Synchronization
+When an archive entry replaces a previously extracted path with a different entry type (e.g. a regular file replaced by a directory, special node, or large file) while the earlier task is still in flight on a background worker, Daetar automatically issues an ordering synchronization barrier (`ExtractTask::Sync`) to the specific worker responsible for that directory. This guarantees strict archive sequence ordering. For ordinary archives without replaced paths, zero barriers are issued (`Ordering Barriers: 0 (0ns)`).
 
 ---
 

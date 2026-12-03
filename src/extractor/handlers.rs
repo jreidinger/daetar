@@ -3,11 +3,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::entry::{special_node_kind, EntryContext};
 use super::finalize::{finalize, Deferred};
-use super::workers::Workers;
+use super::workers::{Route, Workers};
 use crate::buffer_pool::{Chunk, ChunkPool};
 use crate::cli::Cli;
 use crate::error::{Error, Result};
@@ -21,8 +21,14 @@ use crate::symlink::{handle_symlink_entry, SymlinkOutcome};
 use crate::task::{ExtractTask, TaskPayload};
 
 /// Reads a fixed-length slice from `entry` into a freshly checked-out pool chunk.
-pub fn read_chunk<R: Read>(pool: &Arc<ChunkPool>, entry: &mut R, len: usize) -> Result<Chunk> {
-    let mut chunk = pool.checkout();
+pub fn read_chunk<R: Read>(
+    pool: &Arc<ChunkPool>,
+    entry: &mut R,
+    len: usize,
+    wait_acc: &mut Duration,
+) -> Result<Chunk> {
+    let (mut chunk, wait) = pool.timed_checkout();
+    *wait_acc += wait;
     entry
         .read_exact(&mut chunk.as_mut_slice()[..len])
         .map_err(Error::Archive)?;
@@ -40,6 +46,7 @@ pub(super) struct ExtractSession<'a> {
     pub(super) workers: Workers,
     deferred: Deferred,
     last_parent_dir: Option<PathBuf>,
+    storage_wait_duration: Duration,
 }
 
 impl<'a> ExtractSession<'a> {
@@ -62,6 +69,7 @@ impl<'a> ExtractSession<'a> {
             workers,
             deferred: Deferred::default(),
             last_parent_dir: None,
+            storage_wait_duration: Duration::ZERO,
         }
     }
 
@@ -69,7 +77,10 @@ impl<'a> ExtractSession<'a> {
     /// redundant syscalls if it matches the previously verified parent directory.
     fn ensure_parent_once(&mut self, dest_path: &Path) -> Result<()> {
         if let Some(parent) = dest_path.parent() {
-            if self.last_parent_dir.as_deref() != Some(parent) {
+            if self.last_parent_dir.as_deref() == Some(parent) {
+                self.stats.reader_parent_cache_hits += 1;
+            } else {
+                self.stats.reader_parent_cache_misses += 1;
                 self.root.ensure_dir_all(parent)?;
                 self.last_parent_dir = Some(parent.to_path_buf());
             }
@@ -77,8 +88,25 @@ impl<'a> ExtractSession<'a> {
         Ok(())
     }
 
+    /// Checks if a task targeting `route` is still in-flight on its owner worker.
+    /// If so, issues an ordering barrier to serialize the reader before replacing the entry.
+    fn check_and_sync_ordering(&mut self, route: &Route) -> Result<()> {
+        if self.workers.is_in_flight(route) {
+            let start = Instant::now();
+            self.workers.sync_for(route)?;
+            self.stats.ordering_sync_duration += start.elapsed();
+            self.stats.ordering_syncs += 1;
+            self.workers.clear_in_flight(route);
+        }
+        Ok(())
+    }
+
     /// Handles a directory entry: eagerly creates it with default mode and defers metadata.
     fn handle_dir(&mut self, ctx: EntryContext) -> Result<()> {
+        let route = self
+            .workers
+            .route_for(ctx.target_mount.io_profile, &ctx.dest_path);
+        self.check_and_sync_ordering(&route)?;
         self.root.create_dir(&ctx.dest_path)?;
         self.stats.dirs_count += 1;
         self.deferred.dirs.push(DirMetadata {
@@ -100,37 +128,64 @@ impl<'a> ExtractSession<'a> {
         entry: &mut tar::Entry<R>,
     ) -> Result<()> {
         if let Some(target) = entry.link_name().map_err(Error::Archive)? {
-            self.stats.symlinks_count += 1;
             self.ensure_parent_once(&ctx.dest_path)?;
 
-            match handle_symlink_entry(
-                &self.root,
-                &ctx.dest_path,
-                &target,
-                ctx.target_mount.supports_symlinks,
-                self.cli.fat_symlinks,
-                &mut self.deferred.symlinks,
-                ctx.uid,
-                ctx.gid,
-                ctx.mode,
-                ctx.mtime,
-            )? {
-                SymlinkOutcome::Created => {
-                    let meta = NodeMetadata {
-                        uid: ctx.uid,
-                        gid: ctx.gid,
-                        mode: None,
-                        mtime: ctx.mtime,
-                        policy: ctx.policy,
-                    };
-                    apply_nofollow_metadata(&self.root, &ctx.dest_path, &meta)?;
-                }
-                SymlinkOutcome::Skipped { warning } => {
-                    if let Some(w) = warning {
-                        self.stats.warnings.push(w);
+            if ctx.target_mount.supports_symlinks {
+                let meta = NodeMetadata {
+                    uid: ctx.uid,
+                    gid: ctx.gid,
+                    mode: None,
+                    mtime: ctx.mtime,
+                    policy: ctx.policy,
+                };
+                let route = self
+                    .workers
+                    .route_for(ctx.target_mount.io_profile, &ctx.dest_path);
+                self.workers.record_in_flight(&route);
+                let target_tx = self.workers.sender(&route);
+
+                let task = ExtractTask::Symlink {
+                    dest_path: ctx.dest_path,
+                    target: target.to_path_buf(),
+                    metadata: meta,
+                };
+
+                let (send_res, wait) = match target_tx.try_send(task) {
+                    Ok(()) => (Ok(()), Duration::ZERO),
+                    Err(crossbeam_channel::TrySendError::Full(task)) => {
+                        let start = Instant::now();
+                        let res = target_tx.send(task);
+                        (res, start.elapsed())
                     }
+                    Err(crossbeam_channel::TrySendError::Disconnected(task)) => {
+                        (Err(crossbeam_channel::SendError(task)), Duration::ZERO)
+                    }
+                };
+                self.storage_wait_duration += wait;
+
+                send_res.map_err(|_| self.workers.resolve(Error::WorkerDisconnected))?;
+            } else {
+                match handle_symlink_entry(
+                    &self.root,
+                    &ctx.dest_path,
+                    &target,
+                    false,
+                    self.cli.fat_symlinks,
+                    &mut self.deferred.symlinks,
+                    ctx.uid,
+                    ctx.gid,
+                    ctx.mode,
+                    ctx.mtime,
+                )? {
+                    SymlinkOutcome::Created => unreachable!(),
+                    SymlinkOutcome::Skipped { warning } => {
+                        self.stats.symlinks_skipped_count += 1;
+                        if let Some(w) = warning {
+                            self.stats.warnings.push(w);
+                        }
+                    }
+                    SymlinkOutcome::Deferred => {}
                 }
-                SymlinkOutcome::Deferred => {}
             }
         }
         Ok(())
@@ -156,6 +211,10 @@ impl<'a> ExtractSession<'a> {
         entry: &mut tar::Entry<R>,
         kind: NodeKind,
     ) -> Result<()> {
+        let route = self
+            .workers
+            .route_for(ctx.target_mount.io_profile, &ctx.dest_path);
+        self.check_and_sync_ordering(&route)?;
         self.stats.special_nodes_count += 1;
         let major = entry
             .header()
@@ -219,10 +278,13 @@ impl<'a> ExtractSession<'a> {
         ctx: EntryContext,
         entry: &mut tar::Entry<R>,
     ) -> Result<()> {
-        self.stats.large_files_count += 1;
-        self.stats.large_files_bytes += ctx.size;
-        self.stats.ops.files_created.fetch_add(1, Ordering::Relaxed);
-        self.stats.ops.write_calls.fetch_add(1, Ordering::Relaxed);
+        let route = self
+            .workers
+            .route_for(ctx.target_mount.io_profile, &ctx.dest_path);
+        self.check_and_sync_ordering(&route)?;
+        // A large file is streamed and completed synchronously by the reader thread before
+        // returning, so it leaves no pending path-writing task in the worker queue.
+        // Therefore, it does not need to be recorded in the in-flight ring buffer.
 
         let big_file_tx = self.workers.big_file_sender(ctx.target_mount.io_profile);
         let file_meta = FileMetadata {
@@ -248,7 +310,10 @@ impl<'a> ExtractSession<'a> {
             .map_err(|e| self.workers.resolve(e))?;
 
         self.stats.large_files_duration += large_start.elapsed();
-        self.stats.bytes_written += written;
+        self.stats.large_files_count += 1;
+        self.stats.large_files_bytes += written;
+        self.stats.ops.files_created.fetch_add(1, Ordering::Relaxed);
+        self.stats.ops.write_ops.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -265,19 +330,27 @@ impl<'a> ExtractSession<'a> {
         let payload = if ctx.size == 0 {
             TaskPayload::Empty
         } else if ctx.size <= chunk_size {
-            TaskPayload::Single(read_chunk(&self.chunk_pool, entry, ctx.size as usize)?)
+            TaskPayload::Single(read_chunk(
+                &self.chunk_pool,
+                entry,
+                ctx.size as usize,
+                &mut self.storage_wait_duration,
+            )?)
         } else {
             let mut chunks = SmallVec::new();
             let mut remaining = ctx.size;
             while remaining > 0 {
                 let to_read = chunk_size.min(remaining) as usize;
-                chunks.push(read_chunk(&self.chunk_pool, entry, to_read)?);
+                chunks.push(read_chunk(
+                    &self.chunk_pool,
+                    entry,
+                    to_read,
+                    &mut self.storage_wait_duration,
+                )?);
                 remaining -= to_read as u64;
             }
             TaskPayload::Multi(chunks)
         };
-
-        self.stats.bytes_written += ctx.size;
 
         let file_meta = FileMetadata {
             uid: ctx.uid,
@@ -288,9 +361,11 @@ impl<'a> ExtractSession<'a> {
             policy: ctx.policy,
         };
 
-        let target_tx = self
+        let route = self
             .workers
-            .sender_for(ctx.target_mount.io_profile, &ctx.dest_path);
+            .route_for(ctx.target_mount.io_profile, &ctx.dest_path);
+        self.workers.record_in_flight(&route);
+        let target_tx = self.workers.sender(&route);
 
         let task = ExtractTask::SmallFile {
             dest_path: ctx.dest_path,
@@ -298,9 +373,20 @@ impl<'a> ExtractSession<'a> {
             metadata: file_meta,
         };
 
-        target_tx
-            .send(task)
-            .map_err(|_| self.workers.resolve(Error::WorkerDisconnected))?;
+        let (send_res, wait) = match target_tx.try_send(task) {
+            Ok(()) => (Ok(()), Duration::ZERO),
+            Err(crossbeam_channel::TrySendError::Full(task)) => {
+                let start = Instant::now();
+                let res = target_tx.send(task);
+                (res, start.elapsed())
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(task)) => {
+                (Err(crossbeam_channel::SendError(task)), Duration::ZERO)
+            }
+        };
+        self.storage_wait_duration += wait;
+
+        send_res.map_err(|_| self.workers.resolve(Error::WorkerDisconnected))?;
         Ok(())
     }
 
@@ -325,6 +411,7 @@ impl<'a> ExtractSession<'a> {
 
     /// Finalizes the extraction session, executing post-stream stages.
     pub(super) fn finish(self) -> Result<()> {
+        self.stats.backpressure_stall_duration = self.storage_wait_duration;
         finalize(&self.root, self.workers, self.deferred, self.stats)
     }
 }

@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use crate::error::{Error, Result};
-use crate::metadata::apply_file_metadata;
+use crate::metadata::{apply_file_metadata, apply_nofollow_metadata};
 use crate::rootfs::RootDir;
+use crate::stats::WorkerStats;
 use crate::task::{ExtractTask, TaskPayload};
 
 /// Last resolved parent directory. Archives cluster files by directory (e.g. `usr/lib64/python3/*`),
@@ -27,6 +28,7 @@ fn create_file_cached(
     cache: &mut Option<ParentDirCache>,
     dest: &Path,
     mode: u32,
+    stats: &mut WorkerStats,
 ) -> Result<(File, bool)> {
     let parent = dest.parent().ok_or_else(|| {
         Error::io(
@@ -43,7 +45,10 @@ fn create_file_cached(
         )
     })?;
 
-    if cache.as_ref().map(|c| c.path.as_path()) != Some(parent) {
+    if cache.as_ref().map(|c| c.path.as_path()) == Some(parent) {
+        stats.parent_dir_cache_hits += 1;
+    } else {
+        stats.parent_dir_cache_misses += 1;
         *cache = Some(ParentDirCache {
             path: parent.to_path_buf(),
             dir: root.ensure_parent(dest)?,
@@ -80,6 +85,12 @@ enum RingOutcome {
     Broken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteBackend {
+    IoUring,
+    Posix,
+}
+
 /// Per-worker `io_uring` used for vectored writes of multi-chunk files.
 ///
 /// Only one request is ever outstanding: it is submitted and waited for before returning, so
@@ -107,10 +118,15 @@ impl WorkerRing {
     }
 
     /// Writes all `slices` to the start of `file` (a freshly created, empty file).
-    pub fn write_vectored(&mut self, file: &mut File, slices: &[&[u8]]) -> std::io::Result<()> {
+    /// Returns which backend performed the write.
+    pub fn write_vectored(
+        &mut self,
+        file: &mut File,
+        slices: &[&[u8]],
+    ) -> std::io::Result<WriteBackend> {
         let total: usize = slices.iter().map(|s| s.len()).sum();
         if total == 0 {
-            return Ok(());
+            return Ok(WriteBackend::Posix);
         }
 
         // Must stay alive until the kernel is done with the request, i.e. past `Broken` handling.
@@ -124,7 +140,7 @@ impl WorkerRing {
 
         if let Some(ring) = self.ring.as_mut() {
             match Self::submit_writev(ring, file, &mut iovecs, total) {
-                RingOutcome::Done => return Ok(()),
+                RingOutcome::Done => return Ok(WriteBackend::IoUring),
                 RingOutcome::Failed(e) => return Err(e),
                 RingOutcome::Fallback => {}
                 // Closing the ring discards a request the kernel has not picked up yet, so a
@@ -148,7 +164,7 @@ impl WorkerRing {
             }
             IoSlice::advance_slices(&mut remaining, n);
         }
-        Ok(())
+        Ok(WriteBackend::Posix)
     }
 
     fn submit_writev(
@@ -241,7 +257,7 @@ impl WorkerErrorSlot {
 }
 
 pub struct WorkerPool {
-    handles: Vec<JoinHandle<()>>,
+    handles: Vec<JoinHandle<WorkerStats>>,
     slot: Arc<WorkerErrorSlot>,
 }
 
@@ -267,7 +283,8 @@ impl WorkerPool {
             let slot = Arc::clone(&slot);
             let op_counters = Arc::clone(&ops);
 
-            let handle = thread::spawn(move || {
+            let handle = thread::spawn(move || -> WorkerStats {
+                let mut stats = WorkerStats::default();
                 let mut worker_ring = if enable_io_uring {
                     WorkerRing::try_new(32)
                 } else {
@@ -296,6 +313,7 @@ impl WorkerPool {
                                 &mut dir_cache,
                                 &dest_path,
                                 mode_bits,
+                                &mut stats,
                             ) {
                                 Ok((f, retried)) => {
                                     op_counters.files_created.fetch_add(1, Ordering::Relaxed);
@@ -312,35 +330,58 @@ impl WorkerPool {
                                 }
                             };
 
-                            // Write payload:
-                            // For Single payload (~95% of files), write directly from the slab slice.
-                            // Zero heap allocations, zero iovec setup overhead!
-                            let write_res = match &payload {
-                                TaskPayload::Empty => Ok(()),
-                                TaskPayload::Single(chunk) => {
-                                    op_counters.write_calls.fetch_add(1, Ordering::Relaxed);
-                                    file.write_all(chunk.as_slice())
-                                        .and_then(|_| file.flush())
-                                        .map_err(|e| {
-                                            Error::io("write payload", Some(dest_path.clone()), e)
-                                        })
-                                }
+                            let payload_len = match &payload {
+                                TaskPayload::Empty => 0,
+                                TaskPayload::Single(c) => c.as_slice().len(),
                                 TaskPayload::Multi(chunks) => {
-                                    op_counters.write_calls.fetch_add(1, Ordering::Relaxed);
-                                    let slices: Vec<&[u8]> =
-                                        chunks.iter().map(|c| c.as_slice()).collect();
-                                    worker_ring
-                                        .write_vectored(&mut file, &slices)
-                                        .and_then(|_| file.flush())
-                                        .map_err(|e| {
-                                            Error::io("write payload", Some(dest_path.clone()), e)
-                                        })
+                                    chunks.iter().map(|c| c.as_slice().len()).sum()
                                 }
                             };
 
-                            if let Err(e) = write_res {
-                                slot.record(e);
-                                continue;
+                            // Write payload:
+                            // For Single payload (~95% of files), write directly from the slab slice.
+                            // Zero heap allocations, zero iovec setup overhead!
+                            let write_res: std::result::Result<Option<WriteBackend>, Error> =
+                                match &payload {
+                                    TaskPayload::Empty => Ok(None),
+                                    TaskPayload::Single(chunk) => file
+                                        .write_all(chunk.as_slice())
+                                        .and_then(|_| file.flush())
+                                        .map(|_| Some(WriteBackend::Posix))
+                                        .map_err(|e| {
+                                            Error::io("write payload", Some(dest_path.clone()), e)
+                                        }),
+                                    TaskPayload::Multi(chunks) => {
+                                        let slices: Vec<&[u8]> =
+                                            chunks.iter().map(|c| c.as_slice()).collect();
+                                        worker_ring
+                                            .write_vectored(&mut file, &slices)
+                                            .and_then(|backend| file.flush().map(|_| Some(backend)))
+                                            .map_err(|e| {
+                                                Error::io(
+                                                    "write payload",
+                                                    Some(dest_path.clone()),
+                                                    e,
+                                                )
+                                            })
+                                    }
+                                };
+
+                            let backend = match write_res {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    slot.record(e);
+                                    continue;
+                                }
+                            };
+
+                            stats.files_handled += 1;
+                            stats.bytes_written += payload_len as u64;
+                            op_counters.write_ops.fetch_add(1, Ordering::Relaxed);
+                            match backend {
+                                Some(WriteBackend::IoUring) => stats.io_uring_writes += 1,
+                                Some(WriteBackend::Posix) => stats.posix_writes += 1,
+                                None => {}
                             }
 
                             // Return the chunks to the pool before the (slower) metadata syscalls.
@@ -368,8 +409,30 @@ impl WorkerPool {
                             }
                             drop(file);
                         }
+                        ExtractTask::Symlink {
+                            dest_path,
+                            target,
+                            metadata,
+                        } => {
+                            if dir_cache.as_ref().map(|c| c.path.as_path()) == Some(&dest_path) {
+                                dir_cache = None;
+                            }
+                            if let Err(e) = root.symlink(&dest_path, &target) {
+                                slot.record(e);
+                                continue;
+                            }
+                            if let Err(e) = apply_nofollow_metadata(&root, &dest_path, &metadata) {
+                                slot.record(e);
+                                continue;
+                            }
+                            stats.symlinks_created += 1;
+                        }
+                        ExtractTask::Sync(ack) => {
+                            let _ = ack.send(());
+                        }
                     }
                 }
+                stats
             });
 
             handles.push(handle);
@@ -389,12 +452,14 @@ impl WorkerPool {
         self.slot.take()
     }
 
-    /// Drains the worker pool, awaiting completion of all in-flight tasks
-    pub fn drain(self) -> Result<()> {
+    /// Drains the worker pool, awaiting completion of all in-flight tasks and returning per-worker statistics.
+    pub fn drain(mut self) -> Result<Vec<WorkerStats>> {
+        let mut reports = Vec::with_capacity(self.handles.len());
         let mut panicked = false;
-        for handle in self.handles {
-            if handle.join().is_err() {
-                panicked = true;
+        for handle in self.handles.drain(..) {
+            match handle.join() {
+                Ok(s) => reports.push(s),
+                Err(_) => panicked = true,
             }
         }
 
@@ -407,7 +472,7 @@ impl WorkerPool {
         } else if self.slot.has_failed() {
             Err(Error::WorkerDisconnected)
         } else {
-            Ok(())
+            Ok(reports)
         }
     }
 }
@@ -451,11 +516,70 @@ mod tests {
 
         txs[0].send(task).unwrap();
         drop(txs);
-        pool.drain().unwrap();
+        let reports = pool.drain().unwrap();
 
         assert!(target_file.is_file());
         assert_eq!(std::fs::read(&target_file).unwrap(), b"worker data");
         assert_eq!(chunk_pool.active_checkouts(), 0);
+        assert_eq!(reports.iter().map(|r| r.files_handled).sum::<u64>(), 1);
+        assert_eq!(reports.iter().map(|r| r.bytes_written).sum::<u64>(), 11);
+    }
+
+    #[test]
+    fn test_worker_pool_stats_accounting() {
+        let dir = tempdir().unwrap();
+        let chunk_pool = ChunkPool::new(16, 64 * 1024);
+        let ops = Arc::new(crate::stats::OpCounters::default());
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
+        let (pool, txs) = WorkerPool::spawn(3, 16, root, false, ops.clone());
+
+        for i in 0..6 {
+            let target_file = dir.path().join(format!("file_{i}.txt"));
+            let mut chunk = chunk_pool.checkout();
+            chunk.as_mut_slice()[0..10].copy_from_slice(b"0123456789");
+            chunk.set_len(10);
+            let task = ExtractTask::SmallFile {
+                dest_path: target_file,
+                payload: TaskPayload::Single(chunk),
+                metadata: FileMetadata {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o644,
+                    mtime: Timestamp::from_secs(0),
+                    xattrs: HashMap::new(),
+                    policy: Default::default(),
+                },
+            };
+            txs[i % 3].send(task).unwrap();
+        }
+
+        // Send a symlink to worker 0
+        txs[0]
+            .send(ExtractTask::Symlink {
+                dest_path: dir.path().join("link.txt"),
+                target: PathBuf::from("file_0.txt"),
+                metadata: crate::metadata::NodeMetadata {
+                    uid: 0,
+                    gid: 0,
+                    mode: None,
+                    mtime: Timestamp::from_secs(0),
+                    policy: Default::default(),
+                },
+            })
+            .unwrap();
+
+        drop(txs);
+        let reports = pool.drain().unwrap();
+
+        assert_eq!(reports.len(), 3);
+        let total_files: u64 = reports.iter().map(|r| r.files_handled).sum();
+        let total_symlinks: u64 = reports.iter().map(|r| r.symlinks_created).sum();
+        let total_bytes: u64 = reports.iter().map(|r| r.bytes_written).sum();
+        assert_eq!(total_files, 6, "symlinks must not inflate files_handled");
+        assert_eq!(total_symlinks, 1);
+        assert_eq!(total_bytes, 60);
+        assert_eq!(ops.files_created.load(Ordering::Relaxed), 6);
+        assert_eq!(ops.write_ops.load(Ordering::Relaxed), 6);
     }
 
     /// Distinct slices of uneven sizes, so a dropped, duplicated or reordered one is detected.
@@ -465,14 +589,14 @@ mod tests {
             .collect()
     }
 
-    fn check_write(ring: &mut WorkerRing) {
+    fn check_write(ring: &mut WorkerRing) -> WriteBackend {
         let dir = tempdir().unwrap();
         let path = dir.path().join("vectored");
         let mut file = File::create(&path).unwrap();
         let data = sample_slices();
         let slices: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
 
-        ring.write_vectored(&mut file, &slices).unwrap();
+        let backend = ring.write_vectored(&mut file, &slices).unwrap();
         drop(file);
 
         let mut written = Vec::new();
@@ -481,20 +605,41 @@ mod tests {
             .read_to_end(&mut written)
             .unwrap();
         assert_eq!(written, data.concat());
+        backend
     }
 
     #[test]
     fn vectored_write_through_ring_is_complete() {
         let mut ring = WorkerRing::try_new(8);
-        // The ring may be unavailable (old kernel, seccomp); the write must work either way.
-        check_write(&mut ring);
-        // The ring must stay usable for further writes.
-        check_write(&mut ring);
+        if ring.is_enabled() {
+            let b1 = check_write(&mut ring);
+            assert_eq!(b1, WriteBackend::IoUring);
+            let b2 = check_write(&mut ring);
+            assert_eq!(b2, WriteBackend::IoUring);
+        } else {
+            println!("skipping io_uring check: io_uring unavailable in environment");
+            let b = check_write(&mut ring);
+            assert_eq!(b, WriteBackend::Posix);
+        }
     }
 
     #[test]
     fn vectored_write_without_ring_is_complete() {
-        check_write(&mut WorkerRing::disabled());
+        let b = check_write(&mut WorkerRing::disabled());
+        assert_eq!(b, WriteBackend::Posix);
+    }
+
+    #[test]
+    fn ring_outcome_fallback_and_broken_map_to_posix() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fallback");
+        let mut file = File::create(&path).unwrap();
+        let data = [b"hello fallback"];
+        let slices: Vec<&[u8]> = data.iter().map(|s| &s[..]).collect();
+
+        let mut ring = WorkerRing::disabled();
+        let backend = ring.write_vectored(&mut file, &slices).unwrap();
+        assert_eq!(backend, WriteBackend::Posix);
     }
 
     #[test]

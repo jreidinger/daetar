@@ -41,7 +41,7 @@ zstd -d -T0 os-image.tar.zst | daetar --target /mnt/target --memory-limit 128M
 | :--- | :--- | :--- | :--- |
 | `--target <PATH>` | Directory path | *Required* | Root directory of the mounted target filesystem hierarchy. |
 | `--fat-symlinks <POLICY>` | `copy`, `skip`, `warn`, `error` | `error` | Behavior when encountering symlinks on filesystems that do not support them (e.g., FAT `/boot`). |
-| `--memory-limit <SIZE\|auto>` | `auto` or size (e.g., `128M`, `2G`) | `auto` | Memory budget for buffer pools and queues. `auto` scales dynamically based on host RAM. |
+| `--memory-limit <SIZE\|auto>` | `auto` or size (e.g., `128M`, `2G`) | `auto` | Memory budget for buffer pools and queues. Minimum allowed limit is 32 MiB. Explicit values below 32 MiB or invalid formats produce a CLI usage error (exit code 2); `auto` scales dynamically based on host RAM clamped between 32 MiB and 2 GiB. |
 | `--workers <N>` | Integer (>= 1) | Auto (CPU/Storage) | Override automatic worker thread pool sizing (excludes main reader thread). Configures parallel NVMe/SSD workers; rotary workers clamp to `clamp(N / 2, 2, 4)`. |
 | `--io-profile <MODE>` | `auto`, `parallel`, `sequential` | `auto` | Override hardware-detected I/O profile. |
 | `--stats` | Flag (boolean) | `false` | Print detailed phase timings, throughput, and bottleneck diagnostics to `stderr` upon extraction completion. |
@@ -104,9 +104,9 @@ Instead of relying on a static hardcoded memory ceiling, Daetar computes a memor
 
 * **`auto` Mode (Default):**
   * Reads `MemTotal` and `MemAvailable` from `/proc/meminfo`.
-  * Allocates a proportional share of available RAM (e.g., 15–25% of `MemAvailable`, clamped to a safe minimum floor such as 32 MB on tiny RAM-disk/edge environments and an upper practical cap such as 2–4 GB on high-memory servers where additional buffering yields diminishing returns).
+  * Allocates a proportional share of available RAM (15–25% of `MemAvailable`), clamped to a safe minimum floor of 32 MiB (`MIN_MEMORY_FLOOR_BYTES`) on tiny RAM-disk/edge environments and an upper practical cap of 2–4 GB on high-memory servers where additional buffering yields diminishing returns.
 * **Explicit Mode (`--memory-limit <SIZE>`):**
-  * Enforces the user-supplied byte ceiling strictly.
+  * Enforces the user-supplied byte ceiling strictly. The minimum allowed memory limit is 32 MiB (`MIN_MEMORY_FLOOR_BYTES`). Explicit values below 32 MiB or invalid formats are rejected as CLI usage errors (exit code 2).
 * **Derived Parameters:** The calculated memory budget dynamically configures:
   1. **Small-File Chunk Pool Capacity:** Total bytes reserved for in-flight small-file chunks is scaled to approximately **$2\times$ the Big Buffer size** (e.g., 16 MB total for an 8 MB big buffer, yielding ~256 chunks). The pool is divided into pre-allocated, fixed-size chunks of **64 KiB**. A fixed 64 KiB chunk size is an exact integer multiple of standard Linux filesystem block sizes (4 KiB ext4/XFS), FAT cluster sizes (16/32 KiB on `/boot`), and large-page architectures (64 KiB pages on `aarch64`/`ppc64le`), natively avoiding Read-Modify-Write (RMW) overhead. Fixed 64 KiB chunks maximize pool density (preventing internal fragmentation and queue starvation from oversized slabs), while multi-chunk files are merged automatically into contiguous multi-page bio requests by the kernel when submitted via vectored I/O. Chunks are checked out and returned via lock-free slab indexing.
   2. **Bounded Channel Depths:**
@@ -207,14 +207,14 @@ When invoked with `--stats`, Daetar tracks high-resolution monotonic timestamps 
    * **Total Elapsed Time:** Complete wall-clock runtime from process start to termination.
 2. **I/O Volume & Throughput Metrics:**
    * Total bytes read from `stdin` and effective pipeline read throughput (MB/s).
-   * Small files breakdown: count, total volume (MB), and average write rate.
-   * Large files breakdown: count, total volume (MB), and streaming write rate.
+   * Small files breakdown: count, total volume (MB), and percentage of total volume.
+   * Large files breakdown: count, total volume (MB), streaming write rate, and percentage of total volume.
    * Item counts: total regular files, directories created, and symlinks resolved (including FAT copies).
 3. **Bottleneck & Pipeline Stall Diagnostics:**
    * **Backpressure Stall Time:** Total cumulative time the main reader thread was blocked waiting for free buffer chunks from the slab pool or available slots in worker channels (indicates storage write / worker throughput bottleneck).
-   * **Upstream Starvation Time:** Total cumulative time the main reader was blocked waiting for bytes from `stdin` while buffer capacity was readily available (indicates upstream decompression / pipe bottleneck).
+   * **Upstream Starvation Time:** Total cumulative time the main reader thread was blocked waiting for input bytes on `read` syscalls from `stdin`.
 
-#### Reference Output Format (`stderr`)
+#### Reference Output Format (`stderr`, illustrative sample)
 ```text
 === Daetar Extraction Statistics ===
 Target Root:            /mnt/target
@@ -231,24 +231,32 @@ Phase Durations:
   Total Elapsed:        5.04 s
 
 Payload Breakdown:
-  Small Files (< 8MB):  118,420 files  (1.42 GB, 294.6 MB/s)
-  Large Files (>= 8MB): 6 files        (2.85 GB, 591.3 MB/s)
-  Directories:          14,210 created
-  Symlinks:             22,410 (12 deferred copies to FAT)
-  Total Extracted:      4.27 GB (847.2 MB/s effective)
+  Small Files (< 8.0MB):   118420 files (1420.00 MB, 50.8%)
+  Large Files (>= 8.0MB):  6 files (1376.00 MB, 591.3 MB/s, 49.2%)
+  Directories:          14210 created
+  Symlinks:             22410 created (12 resolved to FAT)
+  Total Extracted:      2796.00 MB (554.8 MB/s effective)
 
 Pipeline Diagnostics:
-  Backpressure Stall:   142.10 ms (2.8% of stream time - storage limited)
-  Upstream Starvation:  1.21 s   (24.0% of stream time - decompressor limited)
+  Waiting for input:    1.21s (25.1% of stream time - upstream / pipe)
+  Waiting for storage:  142.10ms (2.9% of stream time - backpressure)
 
-Operation & Syscall Counters:
-  Files Created:        118,426 (118,426 direct O_CREAT|O_EXCL, 0 retried)
-  Write Calls:          118,120
-  fchown Calls:         180 (118,246 skipped for root:root)
-  fchmod Calls:         210 (118,216 skipped for standard modes)
-  fsetxattr Calls:      25
-  futimens Calls:       118,426
-  Hard Links Created:   4,210
+Worker Concurrency & Distribution:
+  Files per Worker:     min 14780, median 14800, max 14825 (imbalance: 1.00x)
+  Write Backend:        5920 io_uring, 112500 POSIX (single-chunk files always use POSIX)
+  Parent Dir Cache:     Reader: 89400 hits / 14215 misses; Workers: 94100 hits / 24320 misses
+
+Ordering Synchronization:
+  Ordering Barriers:    0 (0ns)
+
+Operation & Syscall Counters (attempted):
+  Files Created:        118426 (118426 direct O_CREAT|O_EXCL, 0 retried)
+  Write Operations:     118426
+  fchown Attempted:     180 (118246 skipped for root:root)
+  fchmod Attempted:     210 (118216 skipped for standard modes)
+  fsetxattr Attempted:  25
+  futimens Attempted:   118426
+  Hard Links Created:   4210
 ====================================
 ```
 
@@ -267,6 +275,12 @@ Operation & Syscall Counters:
 | PAX `x`, GNU `L`/`K` | Consumed by the `tar` iterator and applied to the next entry; never extracted as files. |
 | PAX `x`/`g` records | `uid`, `gid`, `mtime` (nanoseconds) and xattrs override header fields: local record, then global, then header. See decisions below. |
 
+#### Ordering Synchronization Barrier
+When an archive entry replaces a previously extracted path with a different entry type (e.g. a regular file replaced by a directory, special node, or large file) while an earlier task for the same path is still queued on a background worker, Daetar automatically serializes extraction:
+- **Detection via In-Flight Ring:** Each worker maintains a bounded ring buffer tracking the destination path hashes of its last `channel_depth + 1` queued tasks.
+- **Selective Flush:** On encountering a directory, special node, or large file, Daetar checks the owning worker's ring buffer. If and only if an in-flight match is detected, an `ExtractTask::Sync` barrier is dispatched to that specific worker, waiting for it to finish pending tasks before the reader thread replaces the path.
+- **Zero Overhead on Normal Streams:** For ordinary archives without replaced paths, zero barriers are issued (`Ordering Barriers: 0 (0ns)`). False positives (rare 64-bit hash collisions) only cost a single targeted flush.
+
 **Decisions and rationale**
 
 * **Not delegating special entries to `tar::Entry::unpack`.** Verified against tar 0.4.46: it has no `mknod` support and turns FIFO/device entries into empty regular files without an error. `unpack_in` also validates parents by host-side `canonicalize`, which rejects chroot-style absolute links and bypasses the jail. Unknown types follow the crate's (and POSIX's) "treat as regular file" rule through our own file path instead.
@@ -283,7 +297,7 @@ Operation & Syscall Counters:
 
 * **Exit `0` (Success):** All entries successfully extracted. Non-fatal warnings (e.g. unprivileged device node creation, unknown typeflags, skipped symlinks under `--fat-symlinks=warn`) do not alter the successful `0` exit code.
 * **Exit `1` (Extraction Failure):** Aborts on fatal errors (tar-slip attempts, corrupt headers, unsupported filesystem features, target write failures, or dangling FAT symlink targets). The error is printed to `stderr` formatted as `daetar: <error>`. Any non-fatal warnings encountered prior to the failure are flushed to `stderr` immediately preceding the error message.
-* **Exit `2` (CLI Usage Error):** Invalid command-line arguments or syntax emitted directly by the CLI argument parser (`clap`).
+* **Exit `2` (CLI Usage Error):** Invalid command-line arguments, syntax errors, or invalid `--memory-limit` specifications (values below the 32 MiB floor or unparseable formats) emitted directly by the CLI argument parser (`clap`) or memory budget manager.
 * **Warnings Format:** Emitted to `stderr` as `daetar: warning: <message>`.
 
 ---

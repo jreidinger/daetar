@@ -43,6 +43,19 @@ impl TarBuilder {
         self
     }
 
+    pub fn dir_with_mtime(mut self, path: &str, mode: u32, mtime: u64) -> Self {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(mode);
+        h.set_mtime(mtime);
+        h.set_cksum();
+        self.inner
+            .append_data(&mut h, path, Cursor::new(Vec::new()))
+            .unwrap();
+        self
+    }
+
     pub fn file(mut self, path: &str, content: &[u8], mode: u32) -> Self {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(tar::EntryType::Regular);
