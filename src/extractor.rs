@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::buffer_pool::{Chunk, ChunkPool};
 use crate::cli::Cli;
+use crate::error::{Error, Result};
 use crate::fast_path::FastPathStreamer;
 use crate::header::{read_attrs, EntryAttrs};
 use crate::memory::MemoryBudget;
@@ -18,8 +19,10 @@ use crate::pax::PaxRecords;
 use crate::profiler::{MountIoProfile, MountTable};
 use crate::rootfs::{NodeKind, RootDir};
 use crate::security::sanitize_archive_path;
-use crate::stats::ExtractionStats;
-use crate::symlink::{handle_symlink_entry, resolve_deferred_fat_symlinks, DeferredFatSymlink};
+use crate::stats::{ExtractionStats, Warning};
+use crate::symlink::{
+    handle_symlink_entry, resolve_deferred_fat_symlinks, DeferredFatSymlink, SymlinkOutcome,
+};
 use crate::task::{ExtractTask, TaskPayload};
 use crate::worker::WorkerPool;
 use crate::worker_plan::WorkerPlan;
@@ -48,11 +51,42 @@ fn read_chunk<R: Read>(
     pool: &std::sync::Arc<ChunkPool>,
     entry: &mut R,
     len: usize,
-) -> std::io::Result<Chunk> {
+) -> Result<Chunk> {
     let mut chunk = pool.checkout();
-    entry.read_exact(&mut chunk.as_mut_slice()[..len])?;
+    entry
+        .read_exact(&mut chunk.as_mut_slice()[..len])
+        .map_err(Error::Archive)?;
     chunk.set_len(len);
     Ok(chunk)
+}
+
+/// Error type returned by [`Extractor::extract`] that preserves any warnings collected before failure.
+#[derive(Debug)]
+pub struct ExtractionFailure {
+    pub error: Error,
+    pub warnings: Vec<Warning>,
+}
+
+impl std::fmt::Display for ExtractionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for ExtractionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+impl ExtractionFailure {
+    pub fn kind(&self) -> std::io::ErrorKind {
+        self.error.kind()
+    }
+
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.error.raw_os_error()
+    }
 }
 
 pub struct Extractor<'a> {
@@ -83,8 +117,23 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    /// Runs multi-threaded Phase 3 extraction pipeline on an arbitrary tar input stream (typically stdin)
-    pub fn extract<R: Read>(mut self, reader: R) -> std::io::Result<ExtractionStats> {
+    /// Runs multi-threaded Phase 3 extraction pipeline on an arbitrary tar input stream (typically stdin).
+    /// If extraction fails, returns an [`ExtractionFailure`] containing the error and any warnings
+    /// collected before the failure occurred.
+    pub fn extract<R: Read>(
+        mut self,
+        reader: R,
+    ) -> std::result::Result<ExtractionStats, ExtractionFailure> {
+        match self.extract_inner(reader) {
+            Ok(()) => Ok(self.stats),
+            Err(error) => Err(ExtractionFailure {
+                error,
+                warnings: self.stats.warnings,
+            }),
+        }
+    }
+
+    fn extract_inner<R: Read>(&mut self, reader: R) -> Result<()> {
         let stream_start = Instant::now();
 
         // 0. Open the jailed extraction root: every filesystem access below resolves inside it
@@ -124,23 +173,26 @@ impl<'a> Extractor<'a> {
             FastPathStreamer::new(std::sync::Arc::clone(&root), self.budget.big_buffer_size);
 
         let mut archive = tar::Archive::new(reader);
-        let entries = archive.entries()?;
+        let entries = archive.entries().map_err(Error::Archive)?;
         let mut last_parent_dir: Option<std::path::PathBuf> = None;
         let mut global_pax = PaxRecords::default();
 
         for entry_res in entries {
             // Abort promptly once a worker has failed instead of reading the rest of the stream.
             if parallel_pool.has_failed() || rotary_pool.as_ref().is_some_and(|p| p.has_failed()) {
+                let err = parallel_pool
+                    .take_error()
+                    .or_else(|| rotary_pool.as_ref().and_then(|p| p.take_error()));
                 drop(parallel_txs);
                 drop(rotary_txs);
-                parallel_pool.drain()?;
+                let _ = parallel_pool.drain();
                 if let Some(pool) = rotary_pool {
-                    pool.drain()?;
+                    let _ = pool.drain();
                 }
-                return Err(std::io::Error::other("worker thread failed"));
+                return Err(err.unwrap_or(Error::WorkerDisconnected));
             }
 
-            let mut entry = entry_res?;
+            let mut entry = entry_res.map_err(Error::Archive)?;
             let entry_type = entry.header().entry_type();
 
             // GNU volume label ('V'): a tape label, not a file. GNU tar ignores it on extraction.
@@ -160,8 +212,7 @@ impl<'a> Extractor<'a> {
 
             // PAX/GNU extension records describe other entries and carry no file of their own
             // (the tar crate has already applied the per-entry ones).
-            if entry_type.is_pax_global_extensions()
-                || entry_type.is_pax_local_extensions()
+            if entry_type.is_pax_local_extensions()
                 || entry_type.is_gnu_longname()
                 || entry_type.is_gnu_longlink()
             {
@@ -170,7 +221,7 @@ impl<'a> Extractor<'a> {
             // The real size: for sparse entries the header holds only the stored size.
             let size = entry.size();
 
-            let raw_path = entry.path()?.to_path_buf();
+            let raw_path = entry.path().map_err(Error::Archive)?.to_path_buf();
             // Header fields, overridden by global then local PAX records (GNU tar precedence).
             let header_attrs = read_attrs(entry.header(), &raw_path)?;
             let local_pax = PaxRecords::from_entry(&mut entry, &raw_path)?;
@@ -183,9 +234,7 @@ impl<'a> Extractor<'a> {
                 },
                 xattrs,
             ) = global_pax.resolve(local_pax, header_attrs);
-            let dest_path = sanitize_archive_path(&self.cli.target, &raw_path).map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
-            })?;
+            let dest_path = sanitize_archive_path(&self.cli.target, &raw_path)?;
 
             // Longest-Prefix Mount Route Lookup
             let target_mount = self.mount_table.route(&dest_path);
@@ -208,7 +257,7 @@ impl<'a> Extractor<'a> {
                     policy,
                 });
             } else if entry_type.is_symlink() {
-                if let Some(target) = entry.link_name()? {
+                if let Some(target) = entry.link_name().map_err(Error::Archive)? {
                     self.stats.symlinks_count += 1;
                     if let Some(parent) = dest_path.parent() {
                         if last_parent_dir.as_deref() != Some(parent) {
@@ -216,7 +265,7 @@ impl<'a> Extractor<'a> {
                             last_parent_dir = Some(parent.to_path_buf());
                         }
                     }
-                    let created = handle_symlink_entry(
+                    match handle_symlink_entry(
                         &root,
                         &dest_path,
                         &target,
@@ -227,30 +276,42 @@ impl<'a> Extractor<'a> {
                         gid,
                         mode,
                         mtime,
-                    )?;
-                    if created {
-                        let meta = NodeMetadata {
-                            uid,
-                            gid,
-                            mode: None,
-                            mtime,
-                            policy,
-                        };
-                        apply_nofollow_metadata(&root, &dest_path, &meta)?;
+                    )? {
+                        SymlinkOutcome::Created => {
+                            let meta = NodeMetadata {
+                                uid,
+                                gid,
+                                mode: None,
+                                mtime,
+                                policy,
+                            };
+                            apply_nofollow_metadata(&root, &dest_path, &meta)?;
+                        }
+                        SymlinkOutcome::Skipped { warning } => {
+                            if let Some(w) = warning {
+                                self.stats.warnings.push(w);
+                            }
+                        }
+                        SymlinkOutcome::Deferred => {}
                     }
                 }
             } else if entry_type.is_hard_link() {
-                if let Some(target) = entry.link_name()? {
-                    let target_path =
-                        sanitize_archive_path(&self.cli.target, &target).map_err(|e| {
-                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
-                        })?;
+                if let Some(target) = entry.link_name().map_err(Error::Archive)? {
+                    let target_path = sanitize_archive_path(&self.cli.target, &target)?;
                     self.deferred_hard_links.push((dest_path, target_path));
                 }
             } else if let Some(kind) = special_node_kind(entry_type) {
                 self.stats.special_nodes_count += 1;
-                let major = entry.header().device_major()?.unwrap_or(0);
-                let minor = entry.header().device_minor()?.unwrap_or(0);
+                let major = entry
+                    .header()
+                    .device_major()
+                    .map_err(Error::Archive)?
+                    .unwrap_or(0);
+                let minor = entry
+                    .header()
+                    .device_minor()
+                    .map_err(Error::Archive)?
+                    .unwrap_or(0);
                 // Like GNU tar, report and carry on: unprivileged runs cannot create devices.
                 match root.mknod(&dest_path, kind, mode, major, minor) {
                     Ok(()) => {
@@ -265,23 +326,23 @@ impl<'a> Extractor<'a> {
                     }
                     Err(e) => {
                         self.stats.special_nodes_failed += 1;
-                        eprintln!(
-                            "daetar: warning: cannot create {} '{}': {}",
+                        self.stats.warnings.push(Warning(format!(
+                            "cannot create {} '{}': {}",
                             kind,
                             dest_path.display(),
                             e
-                        );
+                        )));
                     }
                 }
             } else {
                 // Regular files, plus everything else: POSIX, GNU tar and the tar crate all treat an
                 // unrecognized typeflag as a regular file. GNU tar warns about it, and so do we.
                 if !matches!(entry_type.as_byte(), b'0' | 0 | b'7' | b'S') {
-                    eprintln!(
-                        "daetar: warning: {}: unknown file type '{}', extracted as normal file",
+                    self.stats.warnings.push(Warning(format!(
+                        "{}: unknown file type '{}', extracted as normal file",
                         dest_path.display(),
                         entry_type.as_byte().escape_ascii()
-                    );
+                    )));
                 }
                 if let Some(parent) = dest_path.parent() {
                     if last_parent_dir.as_deref() != Some(parent) {
@@ -338,14 +399,28 @@ impl<'a> Extractor<'a> {
                     };
 
                     let large_start = Instant::now();
-                    let written = fast_path.stream_file(
-                        &mut entry,
-                        size,
-                        &dest_path,
-                        target_mount.supports_fallocate,
-                        big_file_tx,
-                        file_meta,
-                    )?;
+                    let written = fast_path
+                        .stream_file(
+                            &mut entry,
+                            size,
+                            &dest_path,
+                            target_mount.supports_fallocate,
+                            big_file_tx,
+                            file_meta,
+                        )
+                        .map_err(|e| {
+                            if matches!(e, Error::WorkerDisconnected) {
+                                if let Some(err) = parallel_pool.take_error() {
+                                    return err;
+                                }
+                                if let Some(ref pool) = rotary_pool {
+                                    if let Some(err) = pool.take_error() {
+                                        return err;
+                                    }
+                                }
+                            }
+                            e
+                        })?;
                     self.stats.large_files_duration += large_start.elapsed();
                     self.stats.bytes_written += written;
                 } else {
@@ -386,10 +461,7 @@ impl<'a> Extractor<'a> {
                                 return err;
                             }
                         }
-                        std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "Worker thread pool channel disconnected",
-                        )
+                        Error::WorkerDisconnected
                     })?;
                 }
             }
@@ -413,7 +485,7 @@ impl<'a> Extractor<'a> {
         self.stats.drain_duration = drain_start.elapsed();
 
         // Phase 2.5 Finalization: Resolve deferred hard links (now that all regular files are committed to disk)
-        for (link_path, target_path) in self.deferred_hard_links {
+        for (link_path, target_path) in std::mem::take(&mut self.deferred_hard_links) {
             root.hard_link(&target_path, &link_path)?;
             self.stats
                 .ops
@@ -423,15 +495,16 @@ impl<'a> Extractor<'a> {
 
         // Phase 3 Finalization: Resolve deferred FAT symlinks
         let symlink_start = Instant::now();
-        let fat_copies = resolve_deferred_fat_symlinks(&root, self.deferred_symlinks)?;
+        let fat_copies =
+            resolve_deferred_fat_symlinks(&root, std::mem::take(&mut self.deferred_symlinks))?;
         self.stats.fat_symlink_copies_count = fat_copies;
         self.stats.symlink_duration = symlink_start.elapsed();
 
         // Phase 4 Finalization: Apply deferred directory metadata in reverse depth order
         let dir_meta_start = Instant::now();
-        apply_deferred_directory_metadata(&root, self.deferred_dirs)?;
+        apply_deferred_directory_metadata(&root, std::mem::take(&mut self.deferred_dirs))?;
         self.stats.dir_meta_duration = dir_meta_start.elapsed();
 
-        Ok(self.stats)
+        Ok(())
     }
 }

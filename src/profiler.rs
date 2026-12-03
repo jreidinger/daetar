@@ -3,6 +3,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use crate::cli::IoProfileMode;
+use crate::error::{Error, Result};
 
 /// Splits a `dev_t` into (major, minor) using the kernel's encoding. Minors above 255 and majors
 /// above 4095 do not fit the legacy `(dev >> 8, dev & 0xff)` split.
@@ -129,7 +130,7 @@ pub struct MountTable {
 
 impl MountTable {
     /// Discovers active mounts under and including `target_root` by reading `/proc/self/mountinfo`
-    pub fn discover(target_root: &Path, cli_profile: IoProfileMode) -> std::io::Result<Self> {
+    pub fn discover(target_root: &Path, cli_profile: IoProfileMode) -> Result<Self> {
         let mountinfo_path = Path::new("/proc/self/mountinfo");
         if !mountinfo_path.exists() {
             return Ok(Self {
@@ -138,7 +139,9 @@ impl MountTable {
             });
         }
 
-        let lines = Self::mountinfo_lines(&std::fs::read(mountinfo_path)?);
+        let bytes = std::fs::read(mountinfo_path)
+            .map_err(|e| Error::io("read mountinfo", Some(mountinfo_path.to_path_buf()), e))?;
+        let lines = Self::mountinfo_lines(&bytes);
 
         Ok(Self::parse_mountinfo_lines(
             &lines,

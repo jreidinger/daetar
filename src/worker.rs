@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use crate::error::{Error, Result};
 use crate::metadata::apply_file_metadata;
 use crate::rootfs::RootDir;
 use crate::task::{ExtractTask, TaskPayload};
@@ -26,12 +27,21 @@ fn create_file_cached(
     cache: &mut Option<ParentDirCache>,
     dest: &Path,
     mode: u32,
-) -> std::io::Result<(File, bool)> {
-    let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
-    let parent = dest.parent().ok_or_else(|| invalid("path has no parent"))?;
-    let name = dest
-        .file_name()
-        .ok_or_else(|| invalid("path has no file name"))?;
+) -> Result<(File, bool)> {
+    let parent = dest.parent().ok_or_else(|| {
+        Error::io(
+            "resolve destination",
+            Some(dest.to_path_buf()),
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent"),
+        )
+    })?;
+    let name = dest.file_name().ok_or_else(|| {
+        Error::io(
+            "resolve destination",
+            Some(dest.to_path_buf()),
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"),
+        )
+    })?;
 
     if cache.as_ref().map(|c| c.path.as_path()) != Some(parent) {
         *cache = Some(ParentDirCache {
@@ -44,12 +54,12 @@ fn create_file_cached(
         // The cached directory was removed or replaced by a later archive entry: resolve afresh.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let dir = root.ensure_parent(dest)?;
-            let created = root.create_file(&dir, name, mode);
+            let created = root.create_file(&dir, name, mode)?;
             *cache = Some(ParentDirCache {
                 path: parent.to_path_buf(),
                 dir,
             });
-            created
+            Ok(created)
         }
         other => other,
     }
@@ -200,10 +210,39 @@ impl WorkerRing {
     }
 }
 
+struct WorkerErrorSlot {
+    flag: AtomicBool,
+    error: std::sync::Mutex<Option<Error>>,
+}
+
+impl WorkerErrorSlot {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            error: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn record(&self, err: Error) {
+        let mut guard = self.error.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    fn has_failed(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn take(&self) -> Option<Error> {
+        self.error.lock().unwrap().take()
+    }
+}
+
 pub struct WorkerPool {
-    handles: Vec<JoinHandle<std::io::Result<()>>>,
-    has_error: Arc<AtomicBool>,
-    last_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+    handles: Vec<JoinHandle<()>>,
+    slot: Arc<WorkerErrorSlot>,
 }
 
 impl WorkerPool {
@@ -217,8 +256,7 @@ impl WorkerPool {
         enable_io_uring: bool,
         ops: Arc<crate::stats::OpCounters>,
     ) -> (Self, Vec<Sender<ExtractTask>>) {
-        let has_error = Arc::new(AtomicBool::new(false));
-        let last_error = Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::new(WorkerErrorSlot::new());
         let mut handles = Vec::with_capacity(worker_count);
         let mut senders = Vec::with_capacity(worker_count);
 
@@ -226,11 +264,10 @@ impl WorkerPool {
             let (sender, rx) = bounded::<ExtractTask>(channel_depth);
             senders.push(sender);
             let root = Arc::clone(&root);
-            let err_flag = Arc::clone(&has_error);
-            let err_store = Arc::clone(&last_error);
+            let slot = Arc::clone(&slot);
             let op_counters = Arc::clone(&ops);
 
-            let handle = thread::spawn(move || -> std::io::Result<()> {
+            let handle = thread::spawn(move || {
                 let mut worker_ring = if enable_io_uring {
                     WorkerRing::try_new(32)
                 } else {
@@ -238,10 +275,9 @@ impl WorkerPool {
                 };
 
                 let mut dir_cache: Option<ParentDirCache> = None;
-                let mut failure: Option<std::io::Error> = None;
 
                 while let Ok(task) = rx.recv() {
-                    if err_flag.load(Ordering::Relaxed) {
+                    if slot.has_failed() {
                         // The pool has failed. Keep draining the queue so the reader never blocks
                         // on a full channel; dropping the task returns its chunks to the pool.
                         continue;
@@ -271,15 +307,7 @@ impl WorkerPool {
                                     f
                                 }
                                 Err(e) => {
-                                    let err = std::io::Error::new(
-                                        e.kind(),
-                                        format!("Failed to create file '{:?}': {}", dest_path, e),
-                                    );
-                                    eprintln!("daetar: {}", err);
-                                    err_flag.store(true, Ordering::SeqCst);
-                                    *err_store.lock().unwrap() =
-                                        Some(std::io::Error::new(err.kind(), err.to_string()));
-                                    failure.get_or_insert(err);
+                                    slot.record(e.with_path(dest_path.clone()));
                                     continue;
                                 }
                             };
@@ -291,7 +319,11 @@ impl WorkerPool {
                                 TaskPayload::Empty => Ok(()),
                                 TaskPayload::Single(chunk) => {
                                     op_counters.write_calls.fetch_add(1, Ordering::Relaxed);
-                                    file.write_all(chunk.as_slice()).and_then(|_| file.flush())
+                                    file.write_all(chunk.as_slice())
+                                        .and_then(|_| file.flush())
+                                        .map_err(|e| {
+                                            Error::io("write payload", Some(dest_path.clone()), e)
+                                        })
                                 }
                                 TaskPayload::Multi(chunks) => {
                                     op_counters.write_calls.fetch_add(1, Ordering::Relaxed);
@@ -300,19 +332,14 @@ impl WorkerPool {
                                     worker_ring
                                         .write_vectored(&mut file, &slices)
                                         .and_then(|_| file.flush())
+                                        .map_err(|e| {
+                                            Error::io("write payload", Some(dest_path.clone()), e)
+                                        })
                                 }
                             };
 
                             if let Err(e) = write_res {
-                                let err = std::io::Error::new(
-                                    e.kind(),
-                                    format!("Failed to write payload to '{:?}': {}", dest_path, e),
-                                );
-                                eprintln!("daetar: {}", err);
-                                err_flag.store(true, Ordering::SeqCst);
-                                *err_store.lock().unwrap() =
-                                    Some(std::io::Error::new(err.kind(), err.to_string()));
-                                failure.get_or_insert(err);
+                                slot.record(e);
                                 continue;
                             }
 
@@ -322,91 +349,63 @@ impl WorkerPool {
                             if let Err(e) =
                                 apply_file_metadata(&file, &metadata, Some(&op_counters))
                             {
-                                let err = std::io::Error::new(
-                                    e.kind(),
-                                    format!("Failed to apply metadata on '{:?}': {}", dest_path, e),
-                                );
-                                eprintln!("daetar: {}", err);
-                                err_flag.store(true, Ordering::SeqCst);
-                                *err_store.lock().unwrap() =
-                                    Some(std::io::Error::new(err.kind(), err.to_string()));
-                                failure.get_or_insert(err);
+                                slot.record(e.with_path(dest_path.clone()));
                                 continue;
                             }
 
                             drop(file);
                         }
-                        ExtractTask::FinalizeBigFile { file, metadata } => {
+                        ExtractTask::FinalizeBigFile {
+                            file,
+                            dest_path,
+                            metadata,
+                        } => {
                             if let Err(e) =
                                 apply_file_metadata(&file, &metadata, Some(&op_counters))
                             {
-                                let err = std::io::Error::new(
-                                    e.kind(),
-                                    format!("Failed to apply metadata on big file: {}", e),
-                                );
-                                eprintln!("daetar: {}", err);
-                                err_flag.store(true, Ordering::SeqCst);
-                                *err_store.lock().unwrap() =
-                                    Some(std::io::Error::new(err.kind(), err.to_string()));
-                                failure.get_or_insert(err);
+                                slot.record(e.with_path(dest_path));
                                 continue;
                             }
                             drop(file);
                         }
                     }
                 }
-                failure.map_or(Ok(()), Err)
             });
 
             handles.push(handle);
         }
 
-        let pool = Self {
-            handles,
-            has_error,
-            last_error,
-        };
+        let pool = Self { handles, slot };
 
         (pool, senders)
     }
 
     /// Returns true once any worker in this pool has failed.
     pub fn has_failed(&self) -> bool {
-        self.has_error.load(Ordering::SeqCst)
+        self.slot.has_failed()
     }
 
-    pub fn take_error(&self) -> Option<std::io::Error> {
-        self.last_error.lock().unwrap().take()
+    pub fn take_error(&self) -> Option<Error> {
+        self.slot.take()
     }
 
     /// Drains the worker pool, awaiting completion of all in-flight tasks
-    pub fn drain(self) -> std::io::Result<()> {
-        let mut first_err = None;
+    pub fn drain(self) -> Result<()> {
+        let mut panicked = false;
         for handle in self.handles {
-            match handle.join() {
-                Ok(res) => {
-                    if let Err(e) = res {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(std::io::Error::other(
-                            "Worker thread panicked during extraction",
-                        ));
-                    }
-                }
+            if handle.join().is_err() {
+                panicked = true;
             }
         }
 
-        if let Some(e) = first_err {
+        if let Some(e) = self.slot.take() {
             Err(e)
-        } else if let Some(e) = self.last_error.lock().unwrap().take() {
-            Err(e)
-        } else if self.has_error.load(Ordering::SeqCst) {
-            Err(std::io::Error::other("Worker thread encountered an error"))
+        } else if panicked {
+            Err(Error::WorkerPanic(
+                "Worker thread panicked during extraction".to_string(),
+            ))
+        } else if self.slot.has_failed() {
+            Err(Error::WorkerDisconnected)
         } else {
             Ok(())
         }
@@ -488,7 +487,6 @@ mod tests {
     fn vectored_write_through_ring_is_complete() {
         let mut ring = WorkerRing::try_new(8);
         // The ring may be unavailable (old kernel, seccomp); the write must work either way.
-        eprintln!("io_uring enabled: {}", ring.is_enabled());
         check_write(&mut ring);
         // The ring must stay usable for further writes.
         check_write(&mut ring);
@@ -527,5 +525,117 @@ mod tests {
             .write_vectored(&mut file, &slices)
             .is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    }
+
+    #[test]
+    fn worker_error_slot_behavior() {
+        let slot = WorkerErrorSlot::new();
+        assert!(!slot.has_failed());
+        assert!(slot.take().is_none());
+
+        let err1 = Error::io(
+            "first op",
+            Some(PathBuf::from("first/path")),
+            std::io::Error::from_raw_os_error(libc::EACCES),
+        );
+        let err2 = Error::io(
+            "second op",
+            Some(PathBuf::from("second/path")),
+            std::io::Error::from_raw_os_error(libc::ENOENT),
+        );
+
+        slot.record(err1);
+        assert!(slot.has_failed());
+
+        // Second error is ignored; first error wins
+        slot.record(err2);
+        assert!(slot.has_failed());
+
+        let taken = slot.take().expect("error must be present");
+        assert!(taken.to_string().contains("first/path"));
+        assert_eq!(taken.raw_os_error(), Some(libc::EACCES));
+
+        // take() returns it once
+        assert!(slot.take().is_none());
+        // has_failed() remains true
+        assert!(slot.has_failed());
+    }
+
+    #[test]
+    fn worker_pool_impossible_path_reports_real_error() {
+        let dir = tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"regular file").unwrap();
+
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
+        let ops = Arc::new(crate::stats::OpCounters::default());
+        let (pool, txs) = WorkerPool::spawn(1, 16, root, false, ops);
+
+        let target_file = blocker.join("child.txt");
+        let task = ExtractTask::SmallFile {
+            dest_path: target_file.clone(),
+            payload: TaskPayload::Empty,
+            metadata: FileMetadata {
+                uid: 1000,
+                gid: 1000,
+                mode: 0o644,
+                mtime: Timestamp::from_secs(0),
+                xattrs: HashMap::new(),
+                policy: Default::default(),
+            },
+        };
+
+        txs[0].send(task).unwrap();
+        drop(txs);
+
+        let err = pool.drain().unwrap_err();
+        assert_ne!(err.to_string(), "worker thread failed");
+        assert!(
+            err.to_string().contains("child.txt") || err.to_string().contains("blocker"),
+            "error should name offending path: {err}"
+        );
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+    }
+
+    #[test]
+    fn finalize_big_file_metadata_error_records_dest_path() {
+        if nix::unistd::geteuid().is_root() {
+            println!("skipping unprivileged EPERM test when running as root");
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let target_file = dir.path().join("big_file.dat");
+        let file = File::create(&target_file).unwrap();
+
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
+        let ops = Arc::new(crate::stats::OpCounters::default());
+        let (pool, txs) = WorkerPool::spawn(1, 16, root, false, ops);
+
+        // Chown to another user with Strict policy will fail with EPERM when not root
+        let metadata = FileMetadata {
+            uid: 65534,
+            gid: 65534,
+            mode: 0o644,
+            mtime: Timestamp::from_secs(0),
+            xattrs: HashMap::new(),
+            policy: crate::metadata::PermissionPolicy::Strict,
+        };
+
+        txs[0]
+            .send(ExtractTask::FinalizeBigFile {
+                file,
+                dest_path: target_file.clone(),
+                metadata,
+            })
+            .unwrap();
+        drop(txs);
+
+        let err = pool.drain().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert!(
+            err.to_string().contains("big_file.dat"),
+            "error should contain destination path: {err}"
+        );
     }
 }

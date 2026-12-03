@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
+use crate::error::{Error, Result};
 use crate::header::EntryAttrs;
 use crate::timestamp::Timestamp;
 
@@ -25,25 +26,21 @@ pub struct PaxRecords {
 impl PaxRecords {
     /// Reads the records attached to `entry` (a PAX header's own body for `x`/`g` entries).
     /// `path` is only used in error messages.
-    pub fn from_entry<R: io::Read>(entry: &mut tar::Entry<R>, path: &Path) -> io::Result<Self> {
+    pub fn from_entry<R: io::Read>(entry: &mut tar::Entry<R>, path: &Path) -> Result<Self> {
         let mut records = Self::default();
-        let Some(extensions) = entry.pax_extensions()? else {
+        let Some(extensions) = entry.pax_extensions().map_err(Error::Archive)? else {
             return Ok(records);
         };
         for extension in extensions {
-            let extension = extension.map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("malformed PAX header record for '{}': {e}", path.display()),
-                )
+            let extension = extension.map_err(|e| Error::Pax {
+                entry: path.to_path_buf(),
+                reason: format!("malformed PAX header record: {e}"),
             })?;
             // Records with non-UTF-8 keys cannot be one of ours.
             let Ok(key) = extension.key() else { continue };
-            let bad = |what: &str| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid PAX {what} record for '{}'", path.display()),
-                )
+            let bad = |what: &str| Error::Pax {
+                entry: path.to_path_buf(),
+                reason: format!("invalid PAX {what} record"),
             };
             match key {
                 "uid" => records.uid = Some(parse_id(&extension, "uid").ok_or_else(|| bad("uid"))?),

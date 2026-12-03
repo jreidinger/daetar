@@ -4,6 +4,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::error::{Error, Result};
 use crate::metadata::FileMetadata;
 use crate::rootfs::RootDir;
 use crate::task::ExtractTask;
@@ -35,10 +36,14 @@ impl FastPathStreamer {
         supports_fallocate: bool,
         target_tx: &Sender<ExtractTask>,
         metadata: FileMetadata,
-    ) -> std::io::Result<u64> {
+    ) -> Result<u64> {
         let mode_bits = metadata.mode & 0o7777;
         let name = dest_path.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+            Error::io(
+                "resolve destination",
+                Some(dest_path.to_path_buf()),
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"),
+            )
         })?;
         let parent = self.root.ensure_parent(dest_path)?;
         let (mut file, _) = self.root.create_file(&parent, name, mode_bits)?;
@@ -61,13 +66,17 @@ impl FastPathStreamer {
 
         while remaining > 0 {
             let to_read = (chunk_size as u64).min(remaining) as usize;
-            entry.read_exact(&mut self.stream_buf[..to_read])?;
-            file.write_all(&self.stream_buf[..to_read])?;
+            entry
+                .read_exact(&mut self.stream_buf[..to_read])
+                .map_err(Error::Archive)?;
+            file.write_all(&self.stream_buf[..to_read])
+                .map_err(|e| Error::io("write payload", Some(dest_path.to_path_buf()), e))?;
             remaining -= to_read as u64;
             written_total += to_read as u64;
         }
 
-        file.flush()?;
+        file.flush()
+            .map_err(|e| Error::io("flush file", Some(dest_path.to_path_buf()), e))?;
 
         // Advise kernel to initiate asynchronous write-out to physical storage immediately,
         // preventing multi-gigabyte dirty page accumulation and overlapping disk writeback with stream ingestion.
@@ -79,7 +88,13 @@ impl FastPathStreamer {
         // Non-blocking handoff: dispatch file descriptor and metadata to worker channel.
         // Worker applies fchown -> fchmod -> fsetxattr -> futimens and calls close(fd),
         // absorbing journal flush latency while the main thread immediately reads next tar header!
-        let _ = target_tx.send(ExtractTask::FinalizeBigFile { file, metadata });
+        target_tx
+            .send(ExtractTask::FinalizeBigFile {
+                file,
+                dest_path: dest_path.to_path_buf(),
+                metadata,
+            })
+            .map_err(|_| Error::WorkerDisconnected)?;
 
         Ok(written_total)
     }
@@ -160,5 +175,54 @@ mod tests {
             std::fs::metadata(&target_file).unwrap().len(),
             payload.len() as u64
         );
+    }
+
+    #[test]
+    fn stream_file_fails_when_channel_disconnected() {
+        let dir = tempdir().unwrap();
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
+        let mut streamer = FastPathStreamer::new(root, 64 * 1024);
+
+        let target_file = dir.path().join("dropped.bin");
+        let payload = b"some data";
+        let mut tar_builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar_builder
+            .append_data(&mut header, "dropped.bin", Cursor::new(payload.to_vec()))
+            .unwrap();
+        let tar_bytes = tar_builder.into_inner().unwrap();
+        let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+
+        let metadata = FileMetadata {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            mtime: Timestamp::from_secs(1700000000),
+            xattrs: HashMap::new(),
+            policy: Default::default(),
+        };
+
+        let (tx, rx) = bounded(1);
+        drop(rx); // Receiver dropped
+
+        let err = streamer
+            .stream_file(
+                &mut entry,
+                payload.len() as u64,
+                &target_file,
+                true,
+                &tx,
+                metadata,
+            )
+            .unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(matches!(err, Error::WorkerDisconnected));
     }
 }

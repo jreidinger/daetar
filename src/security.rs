@@ -13,16 +13,17 @@ impl std::fmt::Display for SecurityError {
             SecurityError::PathTraversal(p) => {
                 write!(
                     f,
-                    "Tar Slip detected: archive path '{:?}' attempts to escape target root",
-                    p
+                    "Tar Slip detected: archive path '{}' attempts to escape target root",
+                    p.display()
                 )
             }
             SecurityError::InvalidPath(msg) => write!(f, "Invalid archive path: {}", msg),
             SecurityError::SymlinkJailBreach { link, target } => {
                 write!(
                     f,
-                    "Symlink jail breach: link '{:?}' targets '{:?}' outside target root",
-                    link, target
+                    "Symlink jail breach: link '{}' targets '{}' outside target root",
+                    link.display(),
+                    target.display()
                 )
             }
         }
@@ -43,8 +44,8 @@ pub fn sanitize_archive_path(
         match component {
             Component::Prefix(_) => {
                 return Err(SecurityError::InvalidPath(format!(
-                    "Windows prefix not permitted in Linux tar entry: {:?}",
-                    entry_path
+                    "Windows prefix not permitted in Linux tar entry: '{}'",
+                    entry_path.display()
                 )));
             }
             Component::RootDir => {
@@ -195,5 +196,23 @@ mod tests {
             jail_symlink_target(root, link, target_escape),
             Err(SecurityError::SymlinkJailBreach { .. })
         ));
+    }
+
+    #[test]
+    fn test_security_error_display() {
+        let err = SecurityError::PathTraversal(PathBuf::from("../evil"));
+        assert_eq!(
+            err.to_string(),
+            "Tar Slip detected: archive path '../evil' attempts to escape target root"
+        );
+
+        let err_jail = SecurityError::SymlinkJailBreach {
+            link: PathBuf::from("a/b"),
+            target: PathBuf::from("../../etc/shadow"),
+        };
+        assert_eq!(
+            err_jail.to_string(),
+            "Symlink jail breach: link 'a/b' targets '../../etc/shadow' outside target root"
+        );
     }
 }

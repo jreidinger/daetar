@@ -72,6 +72,10 @@ fn main() -> ExitCode {
     let extractor = Extractor::new(&cli, &budget, &mount_table, stats);
     match extractor.extract(buffered_stdin) {
         Ok(final_stats) => {
+            for warning in &final_stats.warnings {
+                eprintln!("{warning}");
+            }
+
             if cli.stats {
                 let limit_desc = format!(
                     "{:.1} MB (Big Buffer: {:.1} MB, Chunk Pool: {:.1} MB [{} chunks])",
@@ -106,18 +110,24 @@ fn main() -> ExitCode {
                     format!("{} ({})", mount_table.entries.len(), summary.join(", "))
                 };
 
-                final_stats.print_summary(
-                    &cli.target,
-                    &limit_desc,
-                    budget.big_buffer_size as f64 / (1024.0 * 1024.0),
-                    &mounts_desc,
-                    &workers_desc,
+                eprint!(
+                    "{}",
+                    final_stats.format_summary(
+                        &cli.target,
+                        &limit_desc,
+                        budget.big_buffer_size as f64 / (1024.0 * 1024.0),
+                        &mounts_desc,
+                        &workers_desc,
+                    )
                 );
             }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("daetar: extraction failed: {}", e);
+        Err(failure) => {
+            for warning in &failure.warnings {
+                eprintln!("{warning}");
+            }
+            eprintln!("daetar: {}", failure.error);
             ExitCode::FAILURE
         }
     }

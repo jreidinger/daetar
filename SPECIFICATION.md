@@ -168,8 +168,8 @@ To eliminate cross-device bottlenecks and avoid ring lock contention, Daetar exp
 ### 4.4 FAT Symlink Resolution Engine (`symlink.rs`)
 To support BLS boot partitions formatted as FAT, Daetar intercepts symlink entries whose target path resolves to a mountpoint with `supports_symlinks == false`:
 
-* **`error` (Default):** Logs the failing symlink path and aborts extraction with a non-zero exit code.
-* **`warn`:** Logs a warning message, skips creating the symlink, and continues without affecting the final exit code (`0`).
+* **`error` (Default):** Aborts extraction with exit code `1` and emits `daetar: Symlink '<link>' -> '<target>' not supported on target filesystem (e.g. FAT /boot). Use --fat-symlinks=copy to resolve as regular file copies.`
+* **`warn`:** Emits `daetar: warning: skipping symlink '<link>' -> '<target>' on filesystem without symlink support`, skips creating the symlink, and continues without affecting the final exit code (`0`).
 * **`skip`:** Silently skips the symlink and continues (`0`).
 * **`copy`:**
   * Because a symlink entry in a `tar` archive frequently precedes the actual target file in the stream (e.g., `vmlinuz -> vmlinuz-6.x.y`), Daetar **defers** copy resolution until all regular files have been extracted.
@@ -278,6 +278,13 @@ Operation & Syscall Counters:
 * **Permission errors are decided per mount (`PermissionPolicy`).** `MountEntry::supports_ownership` is false for FAT-family, iso9660, udf and network filesystems (FAT `chown` fails with `EPERM` even for root; NFS may squash root). `EPERM` is tolerated when not root or on such mounts and is a hard error for root on every other mount; `ENOTSUP`/`EOPNOTSUPP` is always tolerated. The policy travels with each entry's metadata (`FileMetadata`/`DirMetadata`/`NodeMetadata`), so all metadata paths share one rule. Rejected alternative: tolerating `EPERM` unconditionally, which would let a root deployment silently produce wrong ownership on ext4/xfs.
 * **Symlinks and special nodes carry their own metadata.** Ownership and mtime are applied to the entry itself via `chownat`/`utimensat(AT_SYMLINK_NOFOLLOW)` through the jailed parent fd, never to the link target; nodes also get their exact mode.
 * **Directories are created `0755` and finalized at stream end** in reverse depth order; the process runs with `umask(0)`, so `mkdir` modes are exact.
+
+### 4.8 Errors and Exit Codes
+
+* **Exit `0` (Success):** All entries successfully extracted. Non-fatal warnings (e.g. unprivileged device node creation, unknown typeflags, skipped symlinks under `--fat-symlinks=warn`) do not alter the successful `0` exit code.
+* **Exit `1` (Extraction Failure):** Aborts on fatal errors (tar-slip attempts, corrupt headers, unsupported filesystem features, target write failures, or dangling FAT symlink targets). The error is printed to `stderr` formatted as `daetar: <error>`. Any non-fatal warnings encountered prior to the failure are flushed to `stderr` immediately preceding the error message.
+* **Exit `2` (CLI Usage Error):** Invalid command-line arguments or syntax emitted directly by the CLI argument parser (`clap`).
+* **Warnings Format:** Emitted to `stderr` as `daetar: warning: <message>`.
 
 ---
 

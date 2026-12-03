@@ -9,6 +9,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::error::{Error, Result};
 use crate::timestamp::Timestamp;
 
 // Byte ranges of the numeric fields inside the 512-byte header block (POSIX ustar layout,
@@ -28,30 +29,30 @@ pub struct EntryAttrs {
 }
 
 /// Reads the numeric attributes of `header` (the entry at `path`, used for error messages).
-pub fn read_attrs(header: &tar::Header, path: &Path) -> io::Result<EntryAttrs> {
+pub fn read_attrs(header: &tar::Header, path: &Path) -> Result<EntryAttrs> {
     let raw = header.as_bytes();
     let mtime = field(header.mtime(), &raw[MTIME], "mtime", path)?;
     Ok(EntryAttrs {
         uid: field(header.uid(), &raw[UID], "uid", path)?,
         gid: field(header.gid(), &raw[GID], "gid", path)?,
         mode: field(header.mode().map(u64::from), &raw[MODE], "mode", path)? as u32,
-        mtime: Timestamp::from_secs(i64::try_from(mtime).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("mtime {mtime} of '{}' is out of range", path.display()),
-            )
+        mtime: Timestamp::from_secs(i64::try_from(mtime).map_err(|_| Error::Header {
+            entry: path.to_path_buf(),
+            field: "mtime",
+            reason: format!("mtime {mtime} is out of range"),
         })?),
     })
 }
 
-fn field(parsed: io::Result<u64>, raw: &[u8], name: &str, path: &Path) -> io::Result<u64> {
+fn field(parsed: io::Result<u64>, raw: &[u8], name: &'static str, path: &Path) -> Result<u64> {
     match parsed {
         Ok(v) => Ok(v),
         Err(_) if raw.iter().all(|&b| b == 0 || b == b' ') => Ok(0),
-        Err(e) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid {name} in tar header of '{}': {e}", path.display()),
-        )),
+        Err(e) => Err(Error::Header {
+            entry: path.to_path_buf(),
+            field: name,
+            reason: e.to_string(),
+        }),
     }
 }
 

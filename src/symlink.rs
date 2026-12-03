@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::FatSymlinkPolicy;
+use crate::error::{Error, Result};
 use crate::metadata::{apply_file_metadata, FileMetadata};
 use crate::rootfs::RootDir;
+use crate::stats::Warning;
 use crate::timestamp::Timestamp;
 
 #[derive(Debug, Clone)]
@@ -15,8 +17,15 @@ pub struct DeferredFatSymlink {
     pub mtime: Timestamp,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SymlinkOutcome {
+    Created,
+    Skipped { warning: Option<Warning> },
+    Deferred,
+}
+
 /// Handles a symlink entry during archive parsing according to filesystem capability and policy.
-/// Returns Ok(true) if handled immediately, Ok(false) if deferred or skipped.
+/// Returns Ok(SymlinkOutcome) describing the action taken, or an Error if creation or policy fails.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_symlink_entry(
     root: &RootDir,
@@ -29,32 +38,30 @@ pub fn handle_symlink_entry(
     gid: u64,
     mode: u32,
     mtime: Timestamp,
-) -> std::io::Result<bool> {
+) -> Result<SymlinkOutcome> {
     if supports_symlinks {
         // Jailed creation: parents are resolved inside the root and an existing entry is replaced.
         root.symlink(link_path, raw_target)?;
-        return Ok(true);
+        return Ok(SymlinkOutcome::Created);
     }
 
     // Filesystem does NOT support symlinks (e.g. FAT32 /boot ESP)
     match policy {
-        FatSymlinkPolicy::Error => {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!(
-                    "Symlink '{:?}' -> '{:?}' not supported on target filesystem (e.g. FAT /boot). Use --fat-symlinks=copy to resolve as regular file copies.",
-                    link_path, raw_target
-                ),
-            ))
-        }
-        FatSymlinkPolicy::Warn => {
-            eprintln!(
-                "daetar: warning: skipping symlink '{:?}' -> '{:?}' on filesystem without symlink support",
-                link_path, raw_target
-            );
-            Ok(false)
-        }
-        FatSymlinkPolicy::Skip => Ok(false),
+        FatSymlinkPolicy::Error => Err(Error::Unsupported {
+            what: format!(
+                "Symlink '{}' -> '{}' not supported on target filesystem (e.g. FAT /boot). Use --fat-symlinks=copy to resolve as regular file copies.",
+                link_path.display(),
+                raw_target.display()
+            ),
+        }),
+        FatSymlinkPolicy::Warn => Ok(SymlinkOutcome::Skipped {
+            warning: Some(Warning(format!(
+                "skipping symlink '{}' -> '{}' on filesystem without symlink support",
+                link_path.display(),
+                raw_target.display()
+            ))),
+        }),
+        FatSymlinkPolicy::Skip => Ok(SymlinkOutcome::Skipped { warning: None }),
         FatSymlinkPolicy::Copy => {
             // Defer copy resolution until all regular files have been extracted
             deferred.push(DeferredFatSymlink {
@@ -65,7 +72,7 @@ pub fn handle_symlink_entry(
                 mode,
                 mtime,
             });
-            Ok(false)
+            Ok(SymlinkOutcome::Deferred)
         }
     }
 }
@@ -77,40 +84,50 @@ pub fn handle_symlink_entry(
 pub fn resolve_deferred_fat_symlinks(
     root: &RootDir,
     deferred: Vec<DeferredFatSymlink>,
-) -> std::io::Result<u64> {
+) -> Result<u64> {
     let mut resolved_count = 0u64;
 
     for item in deferred {
         let mut source = root
             .open_symlink_target(&item.link_path, &item.raw_target)
             .map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "Cannot resolve FAT symlink '{:?}' -> '{:?}': {}",
-                        item.link_path, item.raw_target, e
-                    ),
-                )
+                e.prefix_context(format!(
+                    "resolve FAT symlink '{}'",
+                    item.link_path.display()
+                ))
             })?;
-        if !source.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "FAT symlink '{:?}' -> '{:?}' does not point to a regular file",
-                    item.link_path, item.raw_target
+        let meta = source
+            .metadata()
+            .map_err(|e| Error::io("stat symlink source", Some(item.raw_target.clone()), e))?;
+        if !meta.is_file() {
+            return Err(Error::io(
+                "resolve FAT symlink",
+                Some(item.link_path.clone()),
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "FAT symlink '{}' -> '{}' does not point to a regular file",
+                        item.link_path.display(),
+                        item.raw_target.display()
+                    ),
                 ),
             ));
         }
 
         let name = item.link_path.file_name().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "symlink path has no file name",
+            Error::io(
+                "resolve destination",
+                Some(item.link_path.clone()),
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "symlink path has no file name",
+                ),
             )
         })?;
         let parent = root.ensure_parent(&item.link_path)?;
         let (mut dest, _) = root.create_file(&parent, name, item.mode & 0o7777)?;
-        std::io::copy(&mut source, &mut dest)?;
+        std::io::copy(&mut source, &mut dest)
+            .map_err(|e| Error::io("copy file data", Some(item.link_path.clone()), e))?;
 
         let meta = FileMetadata {
             uid: item.uid,
@@ -185,6 +202,106 @@ mod tests {
         let root = RootDir::open(target_root).unwrap();
         let result = resolve_deferred_fat_symlinks(&root, deferred);
         assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        let link_str = boot_dir.join("vmlinuz").display().to_string();
+        let target_str = "nonexistent-kernel";
+        let msg = err.to_string();
+        assert_eq!(
+            msg.matches(&link_str).count(),
+            1,
+            "link path must appear exactly once in '{msg}'"
+        );
+        assert_eq!(
+            msg.matches(target_str).count(),
+            1,
+            "target path must appear exactly once in '{msg}'"
+        );
+    }
+
+    #[test]
+    fn test_handle_symlink_entry_outcomes() {
+        let dir = tempdir().unwrap();
+        let root = RootDir::open(dir.path()).unwrap();
+        let link = dir.path().join("link");
+        let target = Path::new("target");
+
+        // Warn policy
+        let mut def = Vec::new();
+        let res = handle_symlink_entry(
+            &root,
+            &link,
+            target,
+            false,
+            FatSymlinkPolicy::Warn,
+            &mut def,
+            0,
+            0,
+            0o755,
+            Timestamp::from_secs(0),
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            SymlinkOutcome::Skipped {
+                warning: Some(Warning(format!(
+                    "skipping symlink '{}' -> '{}' on filesystem without symlink support",
+                    link.display(),
+                    target.display()
+                )))
+            }
+        );
+        assert!(def.is_empty());
+
+        // Skip policy
+        let res = handle_symlink_entry(
+            &root,
+            &link,
+            target,
+            false,
+            FatSymlinkPolicy::Skip,
+            &mut def,
+            0,
+            0,
+            0o755,
+            Timestamp::from_secs(0),
+        )
+        .unwrap();
+        assert_eq!(res, SymlinkOutcome::Skipped { warning: None });
+        assert!(def.is_empty());
+
+        // Copy policy
+        let res = handle_symlink_entry(
+            &root,
+            &link,
+            target,
+            false,
+            FatSymlinkPolicy::Copy,
+            &mut def,
+            0,
+            0,
+            0o755,
+            Timestamp::from_secs(0),
+        )
+        .unwrap();
+        assert_eq!(res, SymlinkOutcome::Deferred);
+        assert_eq!(def.len(), 1);
+
+        // Error policy
+        let err = handle_symlink_entry(
+            &root,
+            &link,
+            target,
+            false,
+            FatSymlinkPolicy::Error,
+            &mut def,
+            0,
+            0,
+            0o755,
+            Timestamp::from_secs(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     }
 }

@@ -51,6 +51,11 @@ fn device_node_failure_warns_and_extraction_continues() {
         assert!(ft.is_char_device());
     } else {
         assert_eq!(stats.special_nodes_failed, 2);
+        assert_eq!(stats.warnings.len(), 2);
+        assert!(stats.warnings[0]
+            .to_string()
+            .contains("cannot create character device"));
+        assert!(stats.warnings[0].to_string().contains("dev/null"));
         // A failed device must not leave a bogus regular file behind.
         assert!(!target.path().join("dev/null").exists());
     }
@@ -69,7 +74,11 @@ fn continuous_and_unknown_typeflags_are_regular_files() {
         .typed("mystery", EntryType::new(b'Z'), b"unknown type data", 0o600)
         .build();
 
-    extract(target.path(), tar).unwrap();
+    let stats = extract(target.path(), tar).unwrap();
+    assert!(stats
+        .warnings
+        .iter()
+        .any(|w| w.to_string().contains("unknown file type 'Z'")));
 
     assert_eq!(
         std::fs::read(target.path().join("contiguous")).unwrap(),
@@ -241,4 +250,38 @@ fn blank_header_numbers_are_zero_but_garbage_is_rejected() {
         !garbage.path().join("f.txt").exists(),
         "nothing may be created from a corrupt header"
     );
+}
+
+#[test]
+fn warnings_preserved_when_extraction_fails() {
+    let target = tempdir().unwrap();
+    let mut tar = TarBuilder::new()
+        .typed("mystery", EntryType::new(b'Z'), b"unknown type data", 0o600)
+        .file("innocent.txt", b"evil", 0o644)
+        .build();
+
+    // Patch "innocent.txt" to "../evil.txt\0" and update checksum
+    if let Some(pos) = tar.windows(12).position(|w| w == b"innocent.txt") {
+        tar[pos..pos + 12].copy_from_slice(b"../evil.txt\0");
+        let header_start = (pos / 512) * 512;
+        let mut sum: u32 = 0;
+        for i in 0..512 {
+            if (148..156).contains(&i) {
+                sum += b' ' as u32;
+            } else {
+                sum += tar[header_start + i] as u32;
+            }
+        }
+        let cksum_str = format!("{:06o}\0 ", sum);
+        tar[header_start + 148..header_start + 156].copy_from_slice(cksum_str.as_bytes());
+    }
+
+    let failure = extract(target.path(), tar).unwrap_err();
+    assert_eq!(failure.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // Unconditional assertion: warning is preserved whether running as root or unprivileged
+    assert_eq!(failure.warnings.len(), 1);
+    assert!(failure.warnings[0]
+        .to_string()
+        .contains("unknown file type 'Z'"));
 }

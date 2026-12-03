@@ -150,11 +150,12 @@ fn test_tar_slip_rejection_in_extractor() {
     let extractor = Extractor::new(&cli, &budget, &mount_table, stats);
     let result = extractor.extract(Cursor::new(tar_bytes));
 
-    assert!(result.is_err());
-    assert_eq!(
-        result.unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        &err.error,
+        daetar::error::Error::Security(daetar::security::SecurityError::PathTraversal(_))
+    ));
 
     // Verify that escaped file was never written
     let outside_path = target_path.parent().unwrap().join("escaped.txt");
@@ -233,7 +234,43 @@ fn test_fat_symlink_copy_policy_integration() {
     assert!(!copied_symlink.is_symlink());
     assert_eq!(std::fs::read(&copied_symlink).unwrap(), kernel_bytes);
 
-    // Test with FatSymlinkPolicy::Error -> must fail
+    // Test with FatSymlinkPolicy::Warn -> must succeed with 1 warning and skip creating symlink
+    std::fs::remove_file(&copied_symlink).unwrap();
+    let cli_warn = Cli {
+        target: target_path.clone(),
+        fat_symlinks: FatSymlinkPolicy::Warn,
+        memory_limit: "auto".to_string(),
+        workers: None,
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    };
+    let extractor_warn = Extractor::new(&cli_warn, &budget, &mount_table, ExtractionStats::new());
+    let warn_stats = extractor_warn
+        .extract(Cursor::new(tar_bytes.clone()))
+        .unwrap();
+    assert_eq!(warn_stats.warnings.len(), 1);
+    assert!(warn_stats.warnings[0]
+        .to_string()
+        .contains("skipping symlink"));
+    assert!(!copied_symlink.exists());
+
+    // Test with FatSymlinkPolicy::Skip -> must succeed with 0 warnings and skip creating symlink
+    let cli_skip = Cli {
+        target: target_path.clone(),
+        fat_symlinks: FatSymlinkPolicy::Skip,
+        memory_limit: "auto".to_string(),
+        workers: None,
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    };
+    let extractor_skip = Extractor::new(&cli_skip, &budget, &mount_table, ExtractionStats::new());
+    let skip_stats = extractor_skip
+        .extract(Cursor::new(tar_bytes.clone()))
+        .unwrap();
+    assert_eq!(skip_stats.warnings.len(), 0);
+    assert!(!copied_symlink.exists());
+
+    // Test with FatSymlinkPolicy::Error -> must fail with Unsupported
     let cli_err = Cli {
         target: target_path.clone(),
         fat_symlinks: FatSymlinkPolicy::Error,
@@ -244,11 +281,12 @@ fn test_fat_symlink_copy_policy_integration() {
     };
     let extractor_err = Extractor::new(&cli_err, &budget, &mount_table, ExtractionStats::new());
     let err_result = extractor_err.extract(Cursor::new(tar_bytes));
-    assert!(err_result.is_err());
-    assert_eq!(
-        err_result.unwrap_err().kind(),
-        std::io::ErrorKind::Unsupported
-    );
+    let err = err_result.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(matches!(
+        &err.error,
+        daetar::error::Error::Unsupported { .. }
+    ));
 }
 
 #[test]
@@ -554,4 +592,43 @@ fn test_reextraction_over_dirty_target() {
         std::fs::read(target_path.join("app/link")).unwrap(),
         orig_content
     );
+}
+
+#[test]
+fn corrupt_non_tar_input_produces_safe_bounded_message() {
+    let target_dir = tempdir().unwrap();
+    let target_path = target_dir.path();
+
+    // Deterministic 2048 pseudo-random bytes
+    let mut garbage = Vec::with_capacity(2048);
+    for i in 0..2048 {
+        garbage.push(((i * 31 + 17) ^ 0xAA) as u8);
+    }
+
+    let cli = Cli {
+        target: target_path.to_path_buf(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "auto".to_string(),
+        workers: None,
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    };
+
+    let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+    let mounts = daetar::profiler::MountTable::discover(&cli.target, cli.io_profile).unwrap();
+    let res = Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+        .extract(Cursor::new(garbage));
+
+    let failure = res.unwrap_err();
+    assert_eq!(failure.kind(), std::io::ErrorKind::InvalidData);
+
+    let msg = failure.to_string();
+    assert!(msg.starts_with("archive error: "));
+    // Must contain no control characters
+    assert!(
+        !msg.chars().any(|c| c.is_control()),
+        "message should contain no control chars: {msg}"
+    );
+    // Must be bounded length (bound 200 + prefix 15 + "..." 3)
+    assert!(msg.chars().count() <= 218, "message too long: {msg}");
 }

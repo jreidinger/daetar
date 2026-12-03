@@ -1,8 +1,10 @@
+use crate::error::{Error, Result};
 use crate::rootfs::RootDir;
 use crate::stats::OpCounters;
 use crate::timestamp::Timestamp;
 use std::collections::HashMap;
 use std::fs::File;
+use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,12 +74,11 @@ pub struct DirMetadata {
 }
 
 /// Narrows a tar uid/gid to the kernel's 32-bit id; larger values cannot exist on Linux.
-fn id_u32(value: u64, what: &str) -> std::io::Result<u32> {
-    u32::try_from(value).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{what} {value} is out of range"),
-        )
+fn id_u32(value: u64, what: &'static str) -> Result<u32> {
+    u32::try_from(value).map_err(|_| Error::Header {
+        entry: PathBuf::new(),
+        field: what,
+        reason: format!("{what} {value} is out of range"),
     })
 }
 
@@ -90,7 +91,7 @@ pub fn apply_file_metadata(
     file: &File,
     meta: &FileMetadata,
     ops: Option<&OpCounters>,
-) -> std::io::Result<()> {
+) -> Result<()> {
     let raw_fd = file.as_raw_fd();
     let is_root = is_root();
 
@@ -110,7 +111,11 @@ pub fn apply_file_metadata(
         if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
             // If not running as root, ignore EPERM for chown
             if !meta.policy.tolerates(e as i32) {
-                return Err(std::io::Error::from_raw_os_error(e as i32));
+                return Err(Error::io(
+                    "fchown",
+                    None,
+                    io::Error::from_raw_os_error(e as i32),
+                ));
             }
         }
     } else if let Some(o) = ops {
@@ -132,7 +137,11 @@ pub fn apply_file_metadata(
         let mode = nix::sys::stat::Mode::from_bits_truncate(mode_bits);
         if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
             if !meta.policy.tolerates(e as i32) {
-                return Err(std::io::Error::from_raw_os_error(e as i32));
+                return Err(Error::io(
+                    "fchmod",
+                    None,
+                    io::Error::from_raw_os_error(e as i32),
+                ));
             }
         }
     } else if let Some(o) = ops {
@@ -167,7 +176,7 @@ pub fn apply_file_metadata(
     if let Err(e) = file.set_times(times) {
         let raw_err = e.raw_os_error().unwrap_or(0);
         if !meta.policy.tolerates(raw_err) {
-            return Err(e);
+            return Err(Error::io("futimens", None, e));
         }
     }
 
@@ -187,17 +196,16 @@ pub struct NodeMetadata {
 
 /// Applies ownership, mode and timestamps to the entry `path` itself, never following a symlink
 /// (so a symlink's target is untouched). Order matches files: chown, chmod, utimens.
-pub fn apply_nofollow_metadata(
-    root: &RootDir,
-    path: &Path,
-    meta: &NodeMetadata,
-) -> std::io::Result<()> {
+pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata) -> Result<()> {
     use rustix::fs::{chmodat, chownat, utimensat, AtFlags, Mode, Timestamps};
     use rustix::fs::{Gid, Uid};
 
     let (dir, name) = root.parent_and_name(path)?;
-    let tolerate = |res: Result<(), rustix::io::Errno>| match res {
-        Err(e) if !meta.policy.tolerates(e.raw_os_error()) => Err(std::io::Error::from(e)),
+    let path_buf = path.to_path_buf();
+    let tolerate = |op: &'static str, res: std::result::Result<(), rustix::io::Errno>| match res {
+        Err(e) if !meta.policy.tolerates(e.raw_os_error()) => {
+            Err(Error::io(op, Some(path_buf.clone()), io::Error::from(e)))
+        }
         _ => Ok(()),
     };
 
@@ -205,23 +213,23 @@ pub fn apply_nofollow_metadata(
     if is_root() && (meta.uid != 0 || meta.gid != 0) {
         let uid = Uid::from_raw(id_u32(meta.uid, "uid")?);
         let gid = Gid::from_raw(id_u32(meta.gid, "gid")?);
-        tolerate(chownat(
-            &dir,
-            name,
-            Some(uid),
-            Some(gid),
-            AtFlags::SYMLINK_NOFOLLOW,
-        ))?;
+        tolerate(
+            "chownat",
+            chownat(&dir, name, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW),
+        )?;
     }
 
     // Only used for nodes we just created, never for symlinks.
     if let Some(mode) = meta.mode {
-        tolerate(chmodat(
-            &dir,
-            name,
-            Mode::from_bits_truncate((mode & 0o7777) as _),
-            AtFlags::empty(),
-        ))?;
+        tolerate(
+            "chmodat",
+            chmodat(
+                &dir,
+                name,
+                Mode::from_bits_truncate((mode & 0o7777) as _),
+                AtFlags::empty(),
+            ),
+        )?;
     }
 
     let ts = rustix::fs::Timespec {
@@ -232,14 +240,22 @@ pub fn apply_nofollow_metadata(
         last_access: ts,
         last_modification: ts,
     };
-    tolerate(utimensat(&dir, name, &times, AtFlags::SYMLINK_NOFOLLOW))
+    tolerate(
+        "utimensat",
+        utimensat(&dir, name, &times, AtFlags::SYMLINK_NOFOLLOW),
+    )
 }
 
 /// Sets an extended attribute on an open file descriptor via libc
-fn set_fd_xattr(fd: std::os::unix::io::RawFd, key: &str, val: &[u8]) -> std::io::Result<()> {
+fn set_fd_xattr(fd: std::os::unix::io::RawFd, key: &str, val: &[u8]) -> Result<()> {
     use std::ffi::CString;
-    let c_key = CString::new(key)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid xattr key"))?;
+    let c_key = CString::new(key).map_err(|_| {
+        Error::io(
+            "set xattr",
+            None,
+            io::Error::new(io::ErrorKind::InvalidData, "Invalid xattr key"),
+        )
+    })?;
 
     let ret = unsafe {
         libc::fsetxattr(
@@ -254,7 +270,7 @@ fn set_fd_xattr(fd: std::os::unix::io::RawFd, key: &str, val: &[u8]) -> std::io:
     if ret == 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error())
+        Err(Error::io("fsetxattr", None, io::Error::last_os_error()))
     }
 }
 
@@ -265,10 +281,7 @@ fn set_fd_xattr(fd: std::os::unix::io::RawFd, key: &str, val: &[u8]) -> std::io:
 /// 2. fchmod
 /// 3. fsetxattr
 /// 4. futimens
-pub fn apply_deferred_directory_metadata(
-    root: &RootDir,
-    mut dirs: Vec<DirMetadata>,
-) -> std::io::Result<()> {
+pub fn apply_deferred_directory_metadata(root: &RootDir, mut dirs: Vec<DirMetadata>) -> Result<()> {
     // Sort deepest first (longest path component count first, then reverse path)
     dirs.sort_by(|a, b| {
         b.path
@@ -291,7 +304,9 @@ pub fn apply_deferred_directory_metadata(
             {
                 continue
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(e)
+            }
         };
         let file = File::from(fd);
         let raw_fd = file.as_raw_fd();
@@ -302,7 +317,11 @@ pub fn apply_deferred_directory_metadata(
             let gid = nix::unistd::Gid::from_raw(id_u32(dir.gid, "gid")?);
             if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
                 if !dir.policy.tolerates(e as i32) {
-                    return Err(std::io::Error::from_raw_os_error(e as i32));
+                    return Err(Error::io(
+                        "fchown",
+                        Some(dir.path.clone()),
+                        io::Error::from_raw_os_error(e as i32),
+                    ));
                 }
             }
         }
@@ -311,7 +330,11 @@ pub fn apply_deferred_directory_metadata(
         let mode = nix::sys::stat::Mode::from_bits_truncate(dir.mode & 0o7777);
         if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
             if !dir.policy.tolerates(e as i32) {
-                return Err(std::io::Error::from_raw_os_error(e as i32));
+                return Err(Error::io(
+                    "fchmod",
+                    Some(dir.path.clone()),
+                    io::Error::from_raw_os_error(e as i32),
+                ));
             }
         }
 
@@ -320,7 +343,7 @@ pub fn apply_deferred_directory_metadata(
             if let Err(e) = set_fd_xattr(raw_fd, key, val) {
                 let raw_err = e.raw_os_error().unwrap_or(0);
                 if !dir.policy.tolerates(raw_err) {
-                    return Err(e);
+                    return Err(e.with_path(dir.path.clone()));
                 }
             }
         }
@@ -332,7 +355,7 @@ pub fn apply_deferred_directory_metadata(
         if let Err(e) = file.set_times(times) {
             let raw_err = e.raw_os_error().unwrap_or(0);
             if !dir.policy.tolerates(raw_err) {
-                return Err(e);
+                return Err(Error::io("futimens", Some(dir.path.clone()), e));
             }
         }
     }

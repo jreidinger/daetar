@@ -177,6 +177,15 @@ zstd -d -c -T0 /path/to/image.tar.zst | \
 
 ---
 
+## Errors and Exit Codes
+
+* **Exit `0` (Success):** Archive extracted successfully. Non-fatal warnings (unprivileged device node creation, unknown typeflags, skipped symlinks under `--fat-symlinks=warn`) do not affect exit status `0`.
+* **Exit `1` (Extraction Failure):** Extraction failed due to an error (tar-slip attempt, corrupted archive header, I/O error, or dangling FAT symlink target). Formatted as `daetar: <error>` on `stderr`. Any warnings collected prior to the failure are printed first.
+* **Exit `2` (CLI Usage Error):** Invalid command-line options reported by the argument parser.
+* **Warnings:** Formatted as `daetar: warning: <message>` and written to `stderr`.
+
+---
+
 ## License
 
 GPL-2.0-or-later. See [LICENSE](LICENSE) for details.

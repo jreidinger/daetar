@@ -5,7 +5,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use daetar::cli::{Cli, FatSymlinkPolicy, IoProfileMode};
-use daetar::extractor::Extractor;
+use daetar::extractor::{ExtractionFailure, Extractor};
 use daetar::memory::MemoryBudget;
 use daetar::profiler::MountTable;
 use daetar::stats::ExtractionStats;
@@ -142,7 +142,10 @@ pub fn test_cli(target: &Path) -> Cli {
 }
 
 /// Runs the extractor over `tar_bytes` into `target`.
-pub fn extract(target: &Path, tar_bytes: Vec<u8>) -> std::io::Result<ExtractionStats> {
+pub fn extract(
+    target: &Path,
+    tar_bytes: Vec<u8>,
+) -> std::result::Result<ExtractionStats, ExtractionFailure> {
     let cli = test_cli(target);
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
     let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();

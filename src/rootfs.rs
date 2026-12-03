@@ -22,6 +22,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::error::{Error, Result};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::io::Errno;
 
@@ -38,7 +39,7 @@ fn dir_mode() -> Mode {
 }
 
 /// Removes `name` below `parent` without following symlinks; directories are removed recursively.
-fn remove_at(parent: impl AsFd, name: &OsStr) -> Result<(), Errno> {
+fn remove_at(parent: impl AsFd, name: &OsStr) -> std::result::Result<(), Errno> {
     let parent = parent.as_fd();
     match fs::unlinkat(parent, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => return Ok(()),
@@ -59,7 +60,7 @@ fn remove_at(parent: impl AsFd, name: &OsStr) -> Result<(), Errno> {
     fs::unlinkat(parent, name, AtFlags::REMOVEDIR)
 }
 
-fn is_dir_at(parent: impl AsFd, name: &OsStr) -> Result<bool, Errno> {
+fn is_dir_at(parent: impl AsFd, name: &OsStr) -> std::result::Result<bool, Errno> {
     let st = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(FileType::from_raw_mode(st.st_mode) == FileType::Directory)
 }
@@ -104,8 +105,14 @@ impl RootDir {
     ///
     /// # Panics
     /// If the kernel does not support `openat2` (Linux < 5.6, or blocked by a seccomp filter).
-    pub fn open(target: &Path) -> io::Result<Self> {
-        let fd = fs::openat(CWD, target, DIR_FLAGS, Mode::empty())?;
+    pub fn open(target: &Path) -> Result<Self> {
+        let fd = fs::openat(CWD, target, DIR_FLAGS, Mode::empty()).map_err(|e| {
+            Error::io(
+                "open target root",
+                Some(target.to_path_buf()),
+                io::Error::from(e),
+            )
+        })?;
 
         if let Err(e) = fs::openat2(&fd, ".", DIR_FLAGS, Mode::empty(), JAILED) {
             panic!(
@@ -126,14 +133,18 @@ impl RootDir {
     }
 
     /// Path of `abs` relative to the root; error if it lies outside.
-    fn rel<'a>(&self, abs: &'a Path) -> io::Result<&'a Path> {
+    fn rel<'a>(&self, abs: &'a Path) -> Result<&'a Path> {
         abs.strip_prefix(&self.path).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "'{}' is outside the extraction root '{}'",
-                    abs.display(),
-                    self.path.display()
+            Error::io(
+                "resolve path",
+                Some(abs.to_path_buf()),
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "'{}' is outside the extraction root '{}'",
+                        abs.display(),
+                        self.path.display()
+                    ),
                 ),
             )
         })
@@ -141,7 +152,12 @@ impl RootDir {
 
     /// Opens `rel` (relative to the root) resolving every symlink *inside* the root.
     /// With `follow_last == false` a symlink in the final component is not followed.
-    fn open_in_root(&self, rel: &Path, flags: OFlags, follow_last: bool) -> Result<OwnedFd, Errno> {
+    fn open_in_root(
+        &self,
+        rel: &Path,
+        flags: OFlags,
+        follow_last: bool,
+    ) -> std::result::Result<OwnedFd, Errno> {
         let mut flags = flags | OFlags::CLOEXEC;
         if !follow_last {
             flags |= OFlags::NOFOLLOW;
@@ -156,40 +172,65 @@ impl RootDir {
 
     /// Opens the directory `abs` (which must be below the root).
     /// `follow_last = false` refuses a symlink in the final component.
-    pub fn open_dir(&self, abs: &Path, follow_last: bool) -> io::Result<OwnedFd> {
-        Ok(self.open_in_root(self.rel(abs)?, DIR_FLAGS, follow_last)?)
+    pub fn open_dir(&self, abs: &Path, follow_last: bool) -> Result<OwnedFd> {
+        let rel = self.rel(abs)?;
+        self.open_in_root(rel, DIR_FLAGS, follow_last).map_err(|e| {
+            Error::io(
+                "open directory",
+                Some(rel.to_path_buf()),
+                io::Error::from(e),
+            )
+        })
     }
 
     /// Opens the existing parent directory of `abs`.
-    pub fn open_parent(&self, abs: &Path) -> io::Result<OwnedFd> {
+    pub fn open_parent(&self, abs: &Path) -> Result<OwnedFd> {
         self.open_dir(Self::parent_of(abs)?, true)
     }
 
-    fn parent_of(abs: &Path) -> io::Result<&Path> {
-        abs.parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))
+    fn parent_of(abs: &Path) -> Result<&Path> {
+        abs.parent().ok_or_else(|| {
+            Error::io(
+                "resolve path",
+                Some(abs.to_path_buf()),
+                io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"),
+            )
+        })
     }
 
     /// `mkdir -p` confined to the root; returns the directory.
-    pub fn ensure_dir_all(&self, abs_dir: &Path) -> io::Result<OwnedFd> {
+    pub fn ensure_dir_all(&self, abs_dir: &Path) -> Result<OwnedFd> {
         let rel = self.rel(abs_dir)?;
         match self.open_in_root(rel, DIR_FLAGS, true) {
             Ok(fd) => return Ok(fd),
             Err(Errno::NOENT) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(Error::io(
+                    "open directory",
+                    Some(rel.to_path_buf()),
+                    io::Error::from(e),
+                ))
+            }
         }
 
         // Slow path, once per new directory: walk down from the root creating what is missing.
         let mut prefix = PathBuf::new();
-        let mut dir = self.fd.try_clone()?;
+        let mut dir = self
+            .fd
+            .try_clone()
+            .map_err(|e| Error::io("clone root fd", Some(rel.to_path_buf()), e))?;
         for comp in rel.components() {
             let name = match comp {
                 Component::Normal(n) => n,
                 Component::CurDir => continue,
                 _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("unexpected component in '{}'", abs_dir.display()),
+                    return Err(Error::io(
+                        "ensure directory",
+                        Some(abs_dir.to_path_buf()),
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("unexpected component in '{}'", abs_dir.display()),
+                        ),
                     ))
                 }
             };
@@ -197,69 +238,119 @@ impl RootDir {
             dir = match self.open_in_root(&prefix, DIR_FLAGS, true) {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) => match fs::mkdirat(&dir, name, dir_mode()) {
-                    Ok(()) => fs::openat(&dir, name, DIR_FLAGS | OFlags::NOFOLLOW, Mode::empty())?,
+                    Ok(()) => fs::openat(&dir, name, DIR_FLAGS | OFlags::NOFOLLOW, Mode::empty())
+                        .map_err(|e| {
+                        Error::io("open directory", Some(prefix.clone()), io::Error::from(e))
+                    })?,
                     // Lost a race with another thread that created it first.
-                    Err(Errno::EXIST) => self.open_in_root(&prefix, DIR_FLAGS, true)?,
-                    Err(e) => return Err(e.into()),
+                    Err(Errno::EXIST) => {
+                        self.open_in_root(&prefix, DIR_FLAGS, true).map_err(|e| {
+                            Error::io("open directory", Some(prefix.clone()), io::Error::from(e))
+                        })?
+                    }
+                    Err(e) => {
+                        return Err(Error::io("mkdir", Some(prefix.clone()), io::Error::from(e)))
+                    }
                 },
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(Error::io(
+                        "open directory",
+                        Some(prefix.clone()),
+                        io::Error::from(e),
+                    ))
+                }
             };
         }
         Ok(dir)
     }
 
     /// Opens the parent directory of `abs`, creating missing ancestors.
-    pub fn ensure_parent(&self, abs: &Path) -> io::Result<OwnedFd> {
+    pub fn ensure_parent(&self, abs: &Path) -> Result<OwnedFd> {
         self.ensure_dir_all(Self::parent_of(abs)?)
     }
 
     /// File name of `abs`, rejecting the root itself (which has no parent inside the root).
-    fn entry_name<'a>(&self, abs: &'a Path) -> io::Result<&'a OsStr> {
+    fn entry_name<'a>(&self, abs: &'a Path) -> Result<&'a OsStr> {
         if self.rel(abs)?.as_os_str().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "operation not permitted on the extraction root itself",
+            return Err(Error::io(
+                "resolve entry",
+                Some(abs.to_path_buf()),
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "operation not permitted on the extraction root itself",
+                ),
             ));
         }
-        abs.file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))
+        abs.file_name().ok_or_else(|| {
+            Error::io(
+                "resolve entry",
+                Some(abs.to_path_buf()),
+                io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"),
+            )
+        })
     }
 
     /// Opens the existing parent directory of `abs` and returns it with the entry's file name,
     /// for `*at` operations on the entry itself (e.g. changing a symlink's own metadata).
-    pub fn parent_and_name<'a>(&self, abs: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
+    pub fn parent_and_name<'a>(&self, abs: &'a Path) -> Result<(OwnedFd, &'a OsStr)> {
         let name = self.entry_name(abs)?;
         Ok((self.open_parent(abs)?, name))
     }
 
     /// Creates the directory `abs`, replacing a non-directory entry. Existing directories are kept.
-    pub fn create_dir(&self, abs: &Path) -> io::Result<()> {
-        if self.rel(abs)?.as_os_str().is_empty() {
+    pub fn create_dir(&self, abs: &Path) -> Result<()> {
+        let rel = self.rel(abs)?;
+        if rel.as_os_str().is_empty() {
             return Ok(());
         }
         let name = self.entry_name(abs)?;
         let parent = self.ensure_parent(abs)?;
+        let rel_buf = rel.to_path_buf();
         match fs::mkdirat(&parent, name, dir_mode()) {
-            Err(Errno::EXIST) if !is_dir_at(&parent, name)? => {
-                remove_at(&parent, name)?;
-                Ok(fs::mkdirat(&parent, name, dir_mode())?)
+            Err(Errno::EXIST) => {
+                let is_dir = is_dir_at(&parent, name).map_err(|e| {
+                    Error::io("stat directory", Some(rel_buf.clone()), io::Error::from(e))
+                })?;
+                if !is_dir {
+                    remove_at(&parent, name).map_err(|e| {
+                        Error::io(
+                            "remove existing file",
+                            Some(rel_buf.clone()),
+                            io::Error::from(e),
+                        )
+                    })?;
+                    fs::mkdirat(&parent, name, dir_mode())
+                        .map_err(|e| Error::io("mkdir", Some(rel_buf), io::Error::from(e)))?;
+                }
+                Ok(())
             }
-            Err(Errno::EXIST) => Ok(()),
-            other => Ok(other?),
+            Err(e) => Err(Error::io("mkdir", Some(rel_buf), io::Error::from(e))),
+            Ok(()) => Ok(()),
         }
     }
 
     /// Creates the symlink `abs_link -> target`, replacing whatever is there.
     /// The target string is stored verbatim; it is only ever resolved inside the root.
-    pub fn symlink(&self, abs_link: &Path, target: &Path) -> io::Result<()> {
+    pub fn symlink(&self, abs_link: &Path, target: &Path) -> Result<()> {
+        let rel = self.rel(abs_link)?;
         let name = self.entry_name(abs_link)?;
         let parent = self.ensure_parent(abs_link)?;
+        let rel_buf = rel.to_path_buf();
         match fs::symlinkat(target, &parent, name) {
             Err(Errno::EXIST) => {
-                remove_at(&parent, name)?;
-                Ok(fs::symlinkat(target, &parent, name)?)
+                remove_at(&parent, name).map_err(|e| {
+                    Error::io(
+                        "remove existing entry",
+                        Some(rel_buf.clone()),
+                        io::Error::from(e),
+                    )
+                })?;
+                fs::symlinkat(target, &parent, name)
+                    .map_err(|e| Error::io("symlink", Some(rel_buf), io::Error::from(e)))?;
+                Ok(())
             }
-            other => Ok(other?),
+            Err(e) => Err(Error::io("symlink", Some(rel_buf), io::Error::from(e))),
+            Ok(()) => Ok(()),
         }
     }
 
@@ -272,54 +363,65 @@ impl RootDir {
         mode: u32,
         major: u32,
         minor: u32,
-    ) -> io::Result<()> {
+    ) -> Result<()> {
+        let rel = self.rel(abs)?;
         let name = self.entry_name(abs)?;
         let parent = self.ensure_parent(abs)?;
         let mode = Mode::from_bits_truncate((mode & 0o7777) as _);
         let dev = fs::makedev(major, minor);
+        let rel_buf = rel.to_path_buf();
         match fs::mknodat(&parent, name, kind.file_type(), mode, dev) {
             Err(Errno::EXIST) => {
-                remove_at(&parent, name)?;
-                Ok(fs::mknodat(&parent, name, kind.file_type(), mode, dev)?)
+                remove_at(&parent, name).map_err(|e| {
+                    Error::io(
+                        "remove existing entry",
+                        Some(rel_buf.clone()),
+                        io::Error::from(e),
+                    )
+                })?;
+                fs::mknodat(&parent, name, kind.file_type(), mode, dev)
+                    .map_err(|e| Error::io("mknod", Some(rel_buf), io::Error::from(e)))?;
+                Ok(())
             }
-            other => Ok(other?),
+            Err(e) => Err(Error::io("mknod", Some(rel_buf), io::Error::from(e))),
+            Ok(()) => Ok(()),
         }
     }
 
     /// Creates `abs_link` as a hard link to the existing `abs_target`, replacing `abs_link`.
-    pub fn hard_link(&self, abs_target: &Path, abs_link: &Path) -> io::Result<()> {
+    pub fn hard_link(&self, abs_target: &Path, abs_link: &Path) -> Result<()> {
         if abs_target == abs_link {
             return Ok(());
         }
+        let rel_link = self.rel(abs_link)?;
         let tname = self.entry_name(abs_target)?;
         let lname = self.entry_name(abs_link)?;
         let tparent = self.open_parent(abs_target)?;
         let lparent = self.ensure_parent(abs_link)?;
+        let rel_buf = rel_link.to_path_buf();
         // Flags empty: never follow a symlink at the final component.
         match fs::linkat(&tparent, tname, &lparent, lname, AtFlags::empty()) {
             Err(Errno::EXIST) => {
-                remove_at(&lparent, lname)?;
-                Ok(fs::linkat(
-                    &tparent,
-                    tname,
-                    &lparent,
-                    lname,
-                    AtFlags::empty(),
-                )?)
+                remove_at(&lparent, lname).map_err(|e| {
+                    Error::io(
+                        "remove existing entry",
+                        Some(rel_buf.clone()),
+                        io::Error::from(e),
+                    )
+                })?;
+                fs::linkat(&tparent, tname, &lparent, lname, AtFlags::empty())
+                    .map_err(|e| Error::io("link", Some(rel_buf), io::Error::from(e)))?;
+                Ok(())
             }
-            other => Ok(other?),
+            Err(e) => Err(Error::io("link", Some(rel_buf), io::Error::from(e))),
+            Ok(()) => Ok(()),
         }
     }
 
     /// Creates the regular file `name` in `parent` with `O_CREAT | O_EXCL` (never following a
     /// symlink). An existing entry is removed and creation retried; the flag reports whether that
     /// happened.
-    pub fn create_file(
-        &self,
-        parent: impl AsFd,
-        name: &OsStr,
-        mode: u32,
-    ) -> io::Result<(File, bool)> {
+    pub fn create_file(&self, parent: impl AsFd, name: &OsStr, mode: u32) -> Result<(File, bool)> {
         const FLAGS: OFlags = OFlags::CREATE
             .union(OFlags::EXCL)
             .union(OFlags::WRONLY)
@@ -327,21 +429,32 @@ impl RootDir {
             .union(OFlags::NOFOLLOW);
         let parent = parent.as_fd();
         let mode = Mode::from_bits_truncate(mode as _);
+        let path = PathBuf::from(name);
         match fs::openat(parent, name, FLAGS, mode) {
             Ok(fd) => Ok((File::from(fd), false)),
             Err(Errno::EXIST) => {
-                remove_at(parent, name)?;
-                Ok((File::from(fs::openat(parent, name, FLAGS, mode)?), true))
+                remove_at(parent, name).map_err(|e| {
+                    Error::io(
+                        "remove existing file",
+                        Some(path.clone()),
+                        io::Error::from(e),
+                    )
+                })?;
+                let fd = fs::openat(parent, name, FLAGS, mode)
+                    .map_err(|e| Error::io("create file", Some(path), io::Error::from(e)))?;
+                Ok((File::from(fd), true))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(Error::io("create file", Some(path), io::Error::from(e))),
         }
     }
 
     /// Opens `abs` for reading, following symlinks but only inside the root.
-    pub fn open_read(&self, abs: &Path) -> io::Result<File> {
-        Ok(self
-            .open_in_root(self.rel(abs)?, OFlags::RDONLY, true)?
-            .into())
+    pub fn open_read(&self, abs: &Path) -> Result<File> {
+        let rel = self.rel(abs)?;
+        let fd = self
+            .open_in_root(rel, OFlags::RDONLY, true)
+            .map_err(|e| Error::io("open file", Some(rel.to_path_buf()), io::Error::from(e)))?;
+        Ok(File::from(fd))
     }
 
     /// Resolves `link_target` of a symlink stored at `abs_link` (relative targets start at the
@@ -349,7 +462,7 @@ impl RootDir {
     ///
     /// The link's directory is computed lexically, which only matters for pathological `..`
     /// chains through other symlinks; the result can never leave the root.
-    pub fn open_symlink_target(&self, abs_link: &Path, link_target: &Path) -> io::Result<File> {
+    pub fn open_symlink_target(&self, abs_link: &Path, link_target: &Path) -> Result<File> {
         let lookup = if link_target.is_absolute() {
             link_target.to_path_buf()
         } else {
@@ -362,7 +475,10 @@ impl RootDir {
             .components()
             .filter(|c| !matches!(c, Component::RootDir))
             .collect();
-        Ok(self.open_in_root(&lookup, OFlags::RDONLY, true)?.into())
+        let fd = self
+            .open_in_root(&lookup, OFlags::RDONLY, true)
+            .map_err(|e| Error::io("open symlink target", Some(lookup), io::Error::from(e)))?;
+        Ok(File::from(fd))
     }
 }
 

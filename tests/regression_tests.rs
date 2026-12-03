@@ -5,10 +5,13 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use common::{extract, TarBuilder};
+use common::{extract, test_cli, TarBuilder};
 use daetar::buffer_pool::ChunkPool;
+use daetar::extractor::Extractor;
+use daetar::memory::MemoryBudget;
 use daetar::metadata::FileMetadata;
-use daetar::stats::OpCounters;
+use daetar::profiler::MountTable;
+use daetar::stats::{ExtractionStats, OpCounters};
 use daetar::task::{ExtractTask, TaskPayload};
 use daetar::timestamp::Timestamp;
 use daetar::worker::WorkerPool;
@@ -100,4 +103,34 @@ fn failed_worker_returns_queued_chunks() {
         0,
         "chunks leaked after worker failure"
     );
+}
+
+#[test]
+fn failed_worker_surfaces_real_error_through_extractor() {
+    let target = tempdir().unwrap();
+    let tar = TarBuilder::new()
+        .file("blocker", b"i am a regular file", 0o644)
+        .file("blocker/child.txt", b"cannot be created", 0o644)
+        .build();
+
+    let target_path = target.path().to_path_buf();
+    let handle = std::thread::spawn(move || {
+        let mut cli = test_cli(&target_path);
+        cli.workers = Some(1);
+        let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+        let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
+        Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+            .extract(std::io::Cursor::new(tar))
+    });
+
+    let res = handle.join().expect("extraction thread must not panic");
+    let failure = res.unwrap_err();
+    let msg = failure.to_string();
+
+    assert_ne!(msg, "worker thread failed");
+    assert!(
+        msg.contains("blocker") || msg.contains("child.txt"),
+        "error message should name the offending path: {msg}"
+    );
+    assert_eq!(failure.raw_os_error(), Some(libc::ENOTDIR));
 }

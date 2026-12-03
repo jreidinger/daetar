@@ -1,5 +1,6 @@
 pub mod buffer_pool;
 pub mod cli;
+pub mod error;
 pub mod extractor;
 pub mod fast_path;
 pub mod header;

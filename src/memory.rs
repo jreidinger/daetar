@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use crate::error::{Error, Result};
+
 pub const CHUNK_SIZE_BYTES: usize = 64 * 1024; // 64 KiB
 pub const MIN_MEMORY_FLOOR_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 pub const MAX_AUTO_CAP_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -29,18 +31,15 @@ pub struct MemoryBudget {
 
 impl MemoryBudget {
     /// Computes the memory budget from CLI input and host system info
-    pub fn compute(cli_limit: &str) -> std::io::Result<Self> {
+    pub fn compute(cli_limit: &str) -> Result<Self> {
         let budget_bytes = if cli_limit.eq_ignore_ascii_case("auto") {
             Self::detect_auto_budget(Path::new("/proc/meminfo"))?
         } else {
             Self::parse_size_str(cli_limit).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "Invalid memory limit format: '{}'. Examples: '128M', '1G', 'auto'",
-                        cli_limit
-                    ),
-                )
+                Error::InvalidArgument(format!(
+                    "Invalid memory limit format: '{}'. Examples: '128M', '1G', 'auto'",
+                    cli_limit
+                ))
             })?
         };
 
@@ -76,7 +75,7 @@ impl MemoryBudget {
     }
 
     /// Parses MemTotal and MemAvailable from /proc/meminfo and allocates ~20% of MemAvailable
-    pub fn detect_auto_budget(meminfo_path: &Path) -> std::io::Result<usize> {
+    pub fn detect_auto_budget(meminfo_path: &Path) -> Result<usize> {
         let file = match File::open(meminfo_path) {
             Ok(f) => f,
             Err(_) => {
@@ -90,7 +89,8 @@ impl MemoryBudget {
         let mut mem_total_kb: Option<usize> = None;
 
         for line in reader.lines() {
-            let line = line?;
+            let line =
+                line.map_err(|e| Error::io("read meminfo", Some(meminfo_path.to_path_buf()), e))?;
             if line.starts_with("MemAvailable:") {
                 mem_available_kb = Self::parse_meminfo_line(&line);
             } else if line.starts_with("MemTotal:") {
