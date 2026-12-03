@@ -305,10 +305,10 @@ clap = { version = "4.5", features = ["derive"] }
 tar = "0.4"
 crossbeam-channel = "0.5"
 smallvec = { version = "1.13", features = ["union"] }
-nix = { version = "0.29", features = ["fs", "ioctl", "user"] }
-xattr = "1.3"
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "process", "pipe"] }
 io-uring = { version = "0.7", features = ["bindgen"] }
-rustix = { version = "1", features = ["fs"] }   # safe *at syscalls, openat2, mknodat
+thiserror = "2.0"
 ```
 
 *(Note: Deliberately excludes `tokio` and heavy async runtimes to keep binary size small, startup instantaneous, and scheduling deterministic across all supported architectures.)*

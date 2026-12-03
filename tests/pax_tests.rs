@@ -71,7 +71,7 @@ fn pax_xattrs_global_and_local_are_merged() {
     // Not every filesystem allows user xattrs (e.g. older tmpfs); there is nothing to test then.
     let probe = target.path().join("probe");
     std::fs::write(&probe, b"").unwrap();
-    if xattr::set(&probe, "user.probe", b"1").is_err() {
+    if rustix::fs::setxattr(&probe, "user.probe", b"1", rustix::fs::XattrFlags::empty()).is_err() {
         eprintln!("skipping: filesystem has no user xattr support");
         return;
     }
@@ -85,20 +85,18 @@ fn pax_xattrs_global_and_local_are_merged() {
     extract(target.path(), tar).unwrap();
 
     let f = target.path().join("f");
-    assert_eq!(
-        xattr::get(&f, "user.default").unwrap().as_deref(),
-        Some(&b"g"[..])
-    );
-    assert_eq!(
-        xattr::get(&f, "user.own").unwrap().as_deref(),
-        Some(&b"l"[..])
-    );
+    let mut buf = vec![0u8; 64];
+    let len = rustix::fs::getxattr(&f, "user.default", &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"g");
+
+    let len = rustix::fs::getxattr(&f, "user.own", &mut buf).unwrap();
+    assert_eq!(&buf[..len], b"l");
 }
 
 #[test]
 fn global_pax_uid_applies_to_entries_that_follow() {
     // Only root can create files owned by another user, so this is checked as root only.
-    if !nix::unistd::geteuid().is_root() {
+    if !rustix::process::geteuid().is_root() {
         return;
     }
     daetar::metadata::init_process_privileges();

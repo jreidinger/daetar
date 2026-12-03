@@ -1,6 +1,5 @@
 use crossbeam_channel::Sender;
 use std::io::{Read, Write};
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -48,13 +47,9 @@ impl FastPathStreamer {
         let parent = self.root.ensure_parent(dest_path)?;
         let (mut file, _) = self.root.create_file(&parent, name, mode_bits)?;
 
-        // Extent Pre-allocation: prevents fragmentation and guarantees contiguous blocks
+        // Extent Pre-allocation: prevents fragmentation (best-effort hint, ignore failures)
         if supports_fallocate && file_size > 0 {
-            let raw_fd = file.as_raw_fd();
-            unsafe {
-                // mode = 0 (standard POSIX fallocate extent allocation)
-                libc::fallocate(raw_fd, 0, 0, file_size as libc::off_t);
-            }
+            let _ = rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, file_size);
         }
 
         // Zero-allocation streaming:
@@ -78,12 +73,8 @@ impl FastPathStreamer {
         file.flush()
             .map_err(|e| Error::io("flush file", Some(dest_path.to_path_buf()), e))?;
 
-        // Advise kernel to initiate asynchronous write-out to physical storage immediately,
-        // preventing multi-gigabyte dirty page accumulation and overlapping disk writeback with stream ingestion.
-        let raw_fd = file.as_raw_fd();
-        unsafe {
-            libc::posix_fadvise(raw_fd, 0, 0, libc::POSIX_FADV_DONTNEED);
-        }
+        // Advise kernel to initiate asynchronous write-out to physical storage (best-effort hint, ignore failures)
+        let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed);
 
         // Non-blocking handoff: dispatch file descriptor and metadata to worker channel.
         // Worker applies fchown -> fchmod -> fsetxattr -> futimens and calls close(fd),

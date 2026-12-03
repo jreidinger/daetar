@@ -654,7 +654,7 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
         let (_outer, rd) = setup();
         let result = rd.mknod(&rd.path().join("null"), NodeKind::CharDevice, 0o666, 1, 3);
-        if nix::unistd::geteuid().is_root() {
+        if rustix::process::geteuid().is_root() {
             result.unwrap();
             assert!(std::fs::symlink_metadata(rd.path().join("null"))
                 .unwrap()

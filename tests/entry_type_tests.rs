@@ -43,7 +43,7 @@ fn device_node_failure_warns_and_extraction_continues() {
         b"still extracted"
     );
     assert_eq!(stats.special_nodes_count, 2);
-    if nix::unistd::geteuid().is_root() {
+    if rustix::process::geteuid().is_root() {
         assert_eq!(stats.special_nodes_failed, 0);
         let ft = std::fs::symlink_metadata(target.path().join("dev/null"))
             .unwrap()

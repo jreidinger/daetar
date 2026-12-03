@@ -5,7 +5,7 @@ use crate::timestamp::Timestamp;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,7 +13,7 @@ static IS_ROOT: AtomicBool = AtomicBool::new(false);
 
 /// Detects process privilege level once at startup.
 pub fn init_process_privileges() {
-    let is_root = unsafe { libc::geteuid() == 0 };
+    let is_root = rustix::process::geteuid().is_root();
     IS_ROOT.store(is_root, Ordering::Relaxed);
 }
 
@@ -74,6 +74,8 @@ pub struct DirMetadata {
 }
 
 /// Narrows a tar uid/gid to the kernel's 32-bit id; larger values cannot exist on Linux.
+/// Note: POSIX fchown treats `(uid_t)-1` (`u32::MAX`) as a sentinel meaning "do not change",
+/// so a tar header attribute equal to `u32::MAX` will leave ownership unchanged.
 fn id_u32(value: u64, what: &'static str) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::Header {
         entry: PathBuf::new(),
@@ -92,7 +94,6 @@ pub fn apply_file_metadata(
     meta: &FileMetadata,
     ops: Option<&OpCounters>,
 ) -> Result<()> {
-    let raw_fd = file.as_raw_fd();
     let is_root = is_root();
 
     // 1. fchown (UID/GID):
@@ -106,16 +107,12 @@ pub fn apply_file_metadata(
         if let Some(o) = ops {
             o.fchown_calls.fetch_add(1, Ordering::Relaxed);
         }
-        let uid = nix::unistd::Uid::from_raw(id_u32(meta.uid, "uid")?);
-        let gid = nix::unistd::Gid::from_raw(id_u32(meta.gid, "gid")?);
-        if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
+        let uid = id_u32(meta.uid, "uid")?;
+        let gid = id_u32(meta.gid, "gid")?;
+        if let Err(e) = std::os::unix::fs::fchown(file, Some(uid), Some(gid)) {
             // If not running as root, ignore EPERM for chown
-            if !meta.policy.tolerates(e as i32) {
-                return Err(Error::io(
-                    "fchown",
-                    None,
-                    io::Error::from_raw_os_error(e as i32),
-                ));
+            if !meta.policy.tolerates(e.raw_os_error().unwrap_or(0)) {
+                return Err(Error::io("fchown", None, e));
             }
         }
     } else if let Some(o) = ops {
@@ -134,14 +131,10 @@ pub fn apply_file_metadata(
         if let Some(o) = ops {
             o.fchmod_calls.fetch_add(1, Ordering::Relaxed);
         }
-        let mode = nix::sys::stat::Mode::from_bits_truncate(mode_bits);
-        if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
-            if !meta.policy.tolerates(e as i32) {
-                return Err(Error::io(
-                    "fchmod",
-                    None,
-                    io::Error::from_raw_os_error(e as i32),
-                ));
+        let perms = std::fs::Permissions::from_mode(mode_bits);
+        if let Err(e) = file.set_permissions(perms) {
+            if !meta.policy.tolerates(e.raw_os_error().unwrap_or(0)) {
+                return Err(Error::io("fchmod", None, e));
             }
         }
     } else if let Some(o) = ops {
@@ -155,7 +148,7 @@ pub fn apply_file_metadata(
                 .fetch_add(meta.xattrs.len() as u64, Ordering::Relaxed);
         }
         for (key, val) in &meta.xattrs {
-            if let Err(e) = set_fd_xattr(raw_fd, key, val) {
+            if let Err(e) = set_fd_xattr(file, key, val) {
                 let raw_err = e.raw_os_error().unwrap_or(0);
                 if !meta.policy.tolerates(raw_err) {
                     return Err(e);
@@ -246,32 +239,10 @@ pub fn apply_nofollow_metadata(root: &RootDir, path: &Path, meta: &NodeMetadata)
     )
 }
 
-/// Sets an extended attribute on an open file descriptor via libc
-fn set_fd_xattr(fd: std::os::unix::io::RawFd, key: &str, val: &[u8]) -> Result<()> {
-    use std::ffi::CString;
-    let c_key = CString::new(key).map_err(|_| {
-        Error::io(
-            "set xattr",
-            None,
-            io::Error::new(io::ErrorKind::InvalidData, "Invalid xattr key"),
-        )
-    })?;
-
-    let ret = unsafe {
-        libc::fsetxattr(
-            fd,
-            c_key.as_ptr(),
-            val.as_ptr() as *const libc::c_void,
-            val.len(),
-            0,
-        )
-    };
-
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(Error::io("fsetxattr", None, io::Error::last_os_error()))
-    }
+/// Sets an extended attribute on an open file descriptor via rustix
+fn set_fd_xattr(fd: impl std::os::fd::AsFd, key: &str, val: &[u8]) -> Result<()> {
+    rustix::fs::fsetxattr(fd, key, val, rustix::fs::XattrFlags::empty())
+        .map_err(|e| Error::io(format!("fsetxattr '{key}'"), None, io::Error::from(e)))
 }
 
 /// Applies directory metadata in reverse depth order so child writes never overwrite
@@ -307,38 +278,29 @@ pub fn apply_deferred_directory_metadata(root: &RootDir, mut dirs: Vec<DirMetada
             Err(e) => return Err(e),
         };
         let file = File::from(fd);
-        let raw_fd = file.as_raw_fd();
 
         // 1. chown
         if !is_root || dir.uid != 0 || dir.gid != 0 {
-            let uid = nix::unistd::Uid::from_raw(id_u32(dir.uid, "uid")?);
-            let gid = nix::unistd::Gid::from_raw(id_u32(dir.gid, "gid")?);
-            if let Err(e) = nix::unistd::fchown(raw_fd, Some(uid), Some(gid)) {
-                if !dir.policy.tolerates(e as i32) {
-                    return Err(Error::io(
-                        "fchown",
-                        Some(dir.path.clone()),
-                        io::Error::from_raw_os_error(e as i32),
-                    ));
+            let uid = id_u32(dir.uid, "uid")?;
+            let gid = id_u32(dir.gid, "gid")?;
+            if let Err(e) = std::os::unix::fs::fchown(&file, Some(uid), Some(gid)) {
+                if !dir.policy.tolerates(e.raw_os_error().unwrap_or(0)) {
+                    return Err(Error::io("fchown", Some(dir.path.clone()), e));
                 }
             }
         }
 
         // 2. chmod
-        let mode = nix::sys::stat::Mode::from_bits_truncate(dir.mode & 0o7777);
-        if let Err(e) = nix::sys::stat::fchmod(raw_fd, mode) {
-            if !dir.policy.tolerates(e as i32) {
-                return Err(Error::io(
-                    "fchmod",
-                    Some(dir.path.clone()),
-                    io::Error::from_raw_os_error(e as i32),
-                ));
+        let perms = std::fs::Permissions::from_mode(dir.mode & 0o7777);
+        if let Err(e) = file.set_permissions(perms) {
+            if !dir.policy.tolerates(e.raw_os_error().unwrap_or(0)) {
+                return Err(Error::io("fchmod", Some(dir.path.clone()), e));
             }
         }
 
         // 3. setxattr
         for (key, val) in &dir.xattrs {
-            if let Err(e) = set_fd_xattr(raw_fd, key, val) {
+            if let Err(e) = set_fd_xattr(&file, key, val) {
                 let raw_err = e.raw_os_error().unwrap_or(0);
                 if !dir.policy.tolerates(raw_err) {
                     return Err(e.with_path(dir.path.clone()));
@@ -494,7 +456,7 @@ mod tests {
     /// A non-root process cannot chown to another user: tolerated by default, fatal when strict.
     #[test]
     fn strict_policy_turns_eperm_into_an_error() {
-        if nix::unistd::geteuid().is_root() {
+        if rustix::process::geteuid().is_root() {
             return; // root can chown anywhere, so there is no EPERM to observe
         }
         let dir = tempdir().unwrap();
@@ -534,5 +496,42 @@ mod tests {
         // 2^32 would silently become 0 (root) with `as u32`.
         let err = id_u32(1 << 32, "uid").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_xattr_roundtrip_through_metadata() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("xattr_test");
+        let file = File::create(&file_path).unwrap();
+
+        let mut xattrs = HashMap::new();
+        xattrs.insert("user.daetar.test".to_string(), b"hello_xattr".to_vec());
+
+        let meta = FileMetadata {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            mtime: Timestamp::from_secs(0),
+            xattrs,
+            policy: PermissionPolicy::Tolerant,
+        };
+
+        // Try to apply metadata
+        if let Err(e) = apply_file_metadata(&file, &meta, None) {
+            println!("skipping xattr test: failed to apply xattr ({e})");
+            return;
+        }
+
+        // Verify with rustix::fs::getxattr
+        let mut buf = vec![0u8; 64];
+        match rustix::fs::getxattr(&file_path, "user.daetar.test", &mut buf) {
+            Ok(len) => {
+                assert_eq!(&buf[..len], b"hello_xattr");
+            }
+            Err(e) if e == rustix::io::Errno::NOTSUP || e == rustix::io::Errno::PERM => {
+                println!("skipping xattr assertion: filesystem does not support user xattrs ({e})");
+            }
+            Err(e) => panic!("unexpected getxattr error: {e}"),
+        }
     }
 }

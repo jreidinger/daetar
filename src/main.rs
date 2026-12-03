@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -11,13 +12,13 @@ use daetar::stats::ExtractionStats;
 
 fn main() -> ExitCode {
     // Clear process umask so O_CREAT mode bits are applied exactly as specified in the archive
-    unsafe {
-        libc::umask(0);
-        // Expand stdin pipe capacity from the 64 KiB kernel default to 1 MiB.
-        // This allows upstream multi-threaded decompressors (e.g. zstd -d -T0) to burst write
-        // up to 1 MiB without stalling, reducing kernel scheduling context-switch overhead by 16x.
-        libc::fcntl(libc::STDIN_FILENO, libc::F_SETPIPE_SZ, 1024 * 1024);
-    }
+    rustix::process::umask(rustix::fs::Mode::empty());
+
+    // Expand stdin pipe capacity from the 64 KiB kernel default to 1 MiB.
+    // This allows upstream multi-threaded decompressors (e.g. zstd -d -T0) to burst write
+    // up to 1 MiB without stalling, reducing kernel scheduling context-switch overhead by 16x.
+    // Ignored if stdin is not a pipe (best-effort hint).
+    let _ = rustix::pipe::fcntl_setpipe_size(std::io::stdin().as_fd(), 1024 * 1024);
 
     // Detect once at startup whether the process is running as root (geteuid() == 0)
     // to avoid redundant geteuid() and fchown(0, 0) syscalls during extraction.

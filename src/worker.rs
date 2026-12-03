@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn finalize_big_file_metadata_error_records_dest_path() {
-        if nix::unistd::geteuid().is_root() {
+        if rustix::process::geteuid().is_root() {
             println!("skipping unprivileged EPERM test when running as root");
             return;
         }

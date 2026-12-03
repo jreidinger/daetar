@@ -51,6 +51,12 @@ impl PaxRecords {
                 }
                 _ => {
                     if let Some(name) = XATTR_PREFIXES.iter().find_map(|p| key.strip_prefix(p)) {
+                        if name.contains('\0') {
+                            return Err(Error::Pax {
+                                entry: path.to_path_buf(),
+                                reason: format!("xattr key contains NUL: {name}"),
+                            });
+                        }
                         records
                             .xattrs
                             .insert(name.to_string(), extension.value_bytes().to_vec());
@@ -159,5 +165,39 @@ mod tests {
         assert_eq!(global.uid, Some(1)); // not mentioned again: kept
         assert_eq!(global.mtime, Some(Timestamp::from_secs(300)));
         assert_eq!(global.xattrs.len(), 1);
+    }
+
+    #[test]
+    fn xattr_key_containing_nul_is_rejected() {
+        use std::io::Cursor;
+        let mut builder = tar::Builder::new(Vec::new());
+
+        let pax_record = b"28 SCHILY.xattr.user.ba\x00d=val\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::XHeader);
+        header.set_size(pax_record.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "pax_head", Cursor::new(pax_record))
+            .unwrap();
+
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_entry_type(tar::EntryType::Regular);
+        file_header.set_size(0);
+        file_header.set_cksum();
+        builder
+            .append_data(&mut file_header, "target_file", Cursor::new(&[]))
+            .unwrap();
+
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+
+        let err = PaxRecords::from_entry(&mut entry, Path::new("victim")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(err, Error::Pax { .. }));
+        assert!(err.to_string().to_lowercase().contains("pax"));
+        assert!(err.to_string().contains("victim"));
     }
 }
