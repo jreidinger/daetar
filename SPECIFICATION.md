@@ -252,7 +252,7 @@ Operation & Syscall Counters:
 ====================================
 ```
 
-### 4.7 Archive Entry Handling & Jailed Root (`extractor.rs`, `rootfs.rs`)
+### 4.7 Archive Entry Handling & Jailed Root (`extractor/`, `rootfs.rs`)
 
 **Reference behavior is GNU `tar -x`.** The `tar` crate is used only to parse the stream; where GNU tar and the crate disagree, GNU tar is followed.
 

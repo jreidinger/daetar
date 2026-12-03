@@ -255,26 +255,10 @@ fn blank_header_numbers_are_zero_but_garbage_is_rejected() {
 #[test]
 fn warnings_preserved_when_extraction_fails() {
     let target = tempdir().unwrap();
-    let mut tar = TarBuilder::new()
+    let tar = TarBuilder::new()
         .typed("mystery", EntryType::new(b'Z'), b"unknown type data", 0o600)
-        .file("innocent.txt", b"evil", 0o644)
+        .raw_path_file(b"../evil.txt", b"evil", 0o644)
         .build();
-
-    // Patch "innocent.txt" to "../evil.txt\0" and update checksum
-    if let Some(pos) = tar.windows(12).position(|w| w == b"innocent.txt") {
-        tar[pos..pos + 12].copy_from_slice(b"../evil.txt\0");
-        let header_start = (pos / 512) * 512;
-        let mut sum: u32 = 0;
-        for i in 0..512 {
-            if (148..156).contains(&i) {
-                sum += b' ' as u32;
-            } else {
-                sum += tar[header_start + i] as u32;
-            }
-        }
-        let cksum_str = format!("{:06o}\0 ", sum);
-        tar[header_start + 148..header_start + 156].copy_from_slice(cksum_str.as_bytes());
-    }
 
     let failure = extract(target.path(), tar).unwrap_err();
     assert_eq!(failure.kind(), std::io::ErrorKind::PermissionDenied);

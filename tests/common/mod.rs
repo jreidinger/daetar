@@ -56,6 +56,46 @@ impl TarBuilder {
         self
     }
 
+    /// Adds a regular file whose header name is written as verbatim bytes (e.g. containing `..`),
+    /// bypassing standard path normalization in `tar::Header::set_path`.
+    pub fn raw_path_file(mut self, raw_name: &[u8], content: &[u8], mode: u32) -> Self {
+        let placeholder = "raw_path_placeholder_for_tar_builder";
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(content.len() as u64);
+        h.set_mode(mode);
+        h.set_mtime(self.mtime);
+        h.set_cksum();
+        self.inner
+            .append_data(&mut h, placeholder, Cursor::new(content.to_vec()))
+            .unwrap();
+
+        let bytes = self.inner.get_mut();
+        if let Some(pos) = bytes
+            .windows(placeholder.len())
+            .position(|w| w == placeholder.as_bytes())
+        {
+            let header_start = (pos / 512) * 512;
+            let name_field = &mut bytes[header_start..header_start + 100];
+            name_field.fill(0);
+            let len = raw_name.len().min(100);
+            name_field[..len].copy_from_slice(&raw_name[..len]);
+
+            // Recompute checksum over the 512-byte header block (bytes 148..156 treated as spaces)
+            let mut sum: u32 = 0;
+            for i in 0..512 {
+                if (148..156).contains(&i) {
+                    sum += b' ' as u32;
+                } else {
+                    sum += bytes[header_start + i] as u32;
+                }
+            }
+            let cksum_str = format!("{:06o}\0 ", sum);
+            bytes[header_start + 148..header_start + 156].copy_from_slice(cksum_str.as_bytes());
+        }
+        self
+    }
+
     pub fn symlink(mut self, path: &str, target: &str) -> Self {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(tar::EntryType::Symlink);

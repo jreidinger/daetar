@@ -304,9 +304,7 @@ pub fn apply_deferred_directory_metadata(root: &RootDir, mut dirs: Vec<DirMetada
             {
                 continue
             }
-            Err(e) => {
-                return Err(e)
-            }
+            Err(e) => return Err(e),
         };
         let file = File::from(fd);
         let raw_fd = file.as_raw_fd();

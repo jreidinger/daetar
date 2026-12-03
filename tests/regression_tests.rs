@@ -134,3 +134,48 @@ fn failed_worker_surfaces_real_error_through_extractor() {
     );
     assert_eq!(failure.raw_os_error(), Some(libc::ENOTDIR));
 }
+
+#[test]
+fn mid_stream_failure_cleans_up_workers_and_chunks() {
+    let target = tempdir().unwrap();
+    let content1 = vec![0x11u8; 1024];
+    let content_multi = vec![0x22u8; 150 * 1024]; // 150 KiB (> 64 KiB, multi-chunk)
+    let content2 = vec![0x33u8; 2048];
+    let content3 = vec![0x44u8; 512];
+
+    let tar = TarBuilder::new()
+        .file("file1.txt", &content1, 0o644)
+        .file("multi_chunk.bin", &content_multi, 0o644)
+        .file("file2.txt", &content2, 0o644)
+        .file("file3.txt", &content3, 0o644)
+        .raw_path_file(b"../evil.txt", b"evil", 0o644)
+        .file("never_reached.txt", b"never", 0o644)
+        .build();
+
+    let failure = extract(target.path(), tar).unwrap_err();
+    assert_eq!(failure.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // After failure return, workers are joined and every file queued before the failure
+    // was completely written to disk.
+    assert_eq!(
+        std::fs::read(target.path().join("file1.txt")).unwrap(),
+        content1
+    );
+    assert_eq!(
+        std::fs::read(target.path().join("multi_chunk.bin")).unwrap(),
+        content_multi
+    );
+    assert_eq!(
+        std::fs::read(target.path().join("file2.txt")).unwrap(),
+        content2
+    );
+    assert_eq!(
+        std::fs::read(target.path().join("file3.txt")).unwrap(),
+        content3
+    );
+
+    // Entries at and after the error were not written
+    let outside_path = target.path().parent().unwrap().join("evil.txt");
+    assert!(!outside_path.exists());
+    assert!(!target.path().join("never_reached.txt").exists());
+}

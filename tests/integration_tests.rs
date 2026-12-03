@@ -1,3 +1,5 @@
+mod common;
+
 use std::io::Cursor;
 use tempfile::tempdir;
 
@@ -99,40 +101,9 @@ fn test_tar_slip_rejection_in_extractor() {
     let target_dir = tempdir().unwrap();
     let target_path = target_dir.path().to_path_buf();
 
-    let mut tar_builder = tar::Builder::new(Vec::new());
-
-    // Add malicious file with path traversal escaping target root
-    let content = b"malicious content";
-    let mut file_header = tar::Header::new_gnu();
-    file_header.set_entry_type(tar::EntryType::Regular);
-    file_header.set_size(content.len() as u64);
-    file_header.set_mode(0o644);
-    file_header.set_cksum();
-    tar_builder
-        .append_data(
-            &mut file_header,
-            "innocent.txt",
-            Cursor::new(content.to_vec()),
-        )
-        .unwrap();
-
-    let mut tar_bytes = tar_builder.into_inner().unwrap();
-
-    // Patch "innocent.txt" to "../evil.txt\0" and update checksum
-    if let Some(pos) = tar_bytes.windows(12).position(|w| w == b"innocent.txt") {
-        tar_bytes[pos..pos + 12].copy_from_slice(b"../evil.txt\0");
-        let header_start = (pos / 512) * 512;
-        let mut sum: u32 = 0;
-        for i in 0..512 {
-            if (148..156).contains(&i) {
-                sum += b' ' as u32;
-            } else {
-                sum += tar_bytes[header_start + i] as u32;
-            }
-        }
-        let cksum_str = format!("{:06o}\0 ", sum);
-        tar_bytes[header_start + 148..header_start + 156].copy_from_slice(cksum_str.as_bytes());
-    }
+    let tar_bytes = common::TarBuilder::new()
+        .raw_path_file(b"../evil.txt", b"malicious content", 0o644)
+        .build();
 
     let cli = Cli {
         target: target_path.clone(),
