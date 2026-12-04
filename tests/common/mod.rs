@@ -123,6 +123,20 @@ impl TarBuilder {
         self
     }
 
+    pub fn hard_link(mut self, path: &str, target: &str) -> Self {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Link);
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_link_name(target).unwrap();
+        h.set_mtime(self.mtime);
+        h.set_cksum();
+        self.inner
+            .append_data(&mut h, path, Cursor::new(Vec::new()))
+            .unwrap();
+        self
+    }
+
     /// Entry of an arbitrary type with a payload (e.g. `Continuous`, or unknown typeflags).
     pub fn typed(mut self, path: &str, kind: tar::EntryType, content: &[u8], mode: u32) -> Self {
         let mut h = tar::Header::new_gnu();
@@ -191,6 +205,7 @@ pub fn test_cli(target: &Path) -> Cli {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
+        experiment: Default::default(),
     }
 }
 

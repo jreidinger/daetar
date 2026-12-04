@@ -68,6 +68,7 @@ fn test_end_to_end_extraction() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -112,6 +113,7 @@ fn test_tar_slip_rejection_in_extractor() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -188,6 +190,7 @@ fn test_fat_symlink_copy_policy_integration() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -213,6 +216,7 @@ fn test_fat_symlink_copy_policy_integration() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
+        ..Default::default()
     };
     let extractor_warn = Extractor::new(&cli_warn, &budget, &mount_table, ExtractionStats::new());
     let warn_stats = extractor_warn
@@ -232,6 +236,7 @@ fn test_fat_symlink_copy_policy_integration() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
+        ..Default::default()
     };
     let extractor_skip = Extractor::new(&cli_skip, &budget, &mount_table, ExtractionStats::new());
     let skip_stats = extractor_skip
@@ -248,6 +253,7 @@ fn test_fat_symlink_copy_policy_integration() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
+        ..Default::default()
     };
     let extractor_err = Extractor::new(&cli_err, &budget, &mount_table, ExtractionStats::new());
     let err_result = extractor_err.extract(Cursor::new(tar_bytes));
@@ -272,6 +278,7 @@ fn test_fast_path_large_file_extraction() {
         workers: Some(2),
         io_profile: IoProfileMode::Parallel,
         stats: true,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -355,6 +362,7 @@ fn test_hard_link_extraction() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -441,6 +449,7 @@ fn test_zero_byte_file_extraction() {
         workers: Some(2),
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -539,6 +548,7 @@ fn test_reextraction_over_dirty_target() {
         workers: Some(2),
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -582,6 +592,7 @@ fn corrupt_non_tar_input_produces_safe_bounded_message() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -668,6 +679,7 @@ fn test_chunk_pool_exhaustion_backpressure() {
         workers: Some(2),
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
 
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -839,6 +851,7 @@ fn test_input_meter_and_diagnostics_reporting() {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
 
     let mut stats = ExtractionStats::new();
@@ -1018,6 +1031,7 @@ fn test_large_file_ordering_replacement() {
         workers: Some(2),
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
 
@@ -1058,6 +1072,7 @@ fn test_large_file_ordering_replacement_reverse() {
         workers: Some(2),
         io_profile: IoProfileMode::Auto,
         stats: true,
+        ..Default::default()
     };
     let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
 
@@ -1079,4 +1094,236 @@ fn test_large_file_ordering_replacement_reverse() {
         std::fs::read(target.path().join("reverse_target.bin")).unwrap(),
         small_content
     );
+}
+
+#[test]
+fn test_experiment_knobs_correctness_matrix() {
+    let budget = MemoryBudget::compute("32M").unwrap();
+    let large_size = budget.big_buffer_size + 1024; // triggers large file path
+
+    // Non-uniform counter pattern for multi-chunk file (detects misordered/corrupted chunks)
+    let mut counter_payload = Vec::with_capacity(150 * 1024);
+    for i in 0..(150 * 1024 / 4) {
+        counter_payload.extend_from_slice(&(i as u32).to_le_bytes());
+    }
+
+    let mut builder = common::TarBuilder::new()
+        .dir("etc", 0o755)
+        .file("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+        .file("etc/group", b"root:x:0:\n", 0o644)
+        .file("multi_chunk.bin", &counter_payload, 0o644) // multi-chunk file
+        .file("big_stream.bin", &vec![0x77; large_size], 0o644) // large file
+        .symlink("etc/passwd_link", "passwd")
+        .file("orig.txt", b"original target", 0o644)
+        .hard_link("orig_hard.txt", "orig.txt")
+        .file("dup.txt", b"old\n", 0o644)
+        .file("dup.txt", b"new\n", 0o644)
+        // Path replaced by another type: regular file replaced by directory with children
+        .file("replaced_node", b"stale file payload\n", 0o644)
+        .dir("replaced_node", 0o755)
+        .file("replaced_node/child.txt", b"child in replaced dir\n", 0o644);
+
+    // Flat directory with 200 files to test fanout routing across workers
+    for i in 0..200 {
+        let fpath = format!("flat_200/f_{i:03}.txt");
+        let content = format!("flat_content_{i}\n").into_bytes();
+        builder = builder.file(&fpath, &content, 0o644);
+    }
+
+    let tar_bytes = builder.build();
+
+    let configs = [
+        "", // default
+        "io_uring=off",
+        "fanout=1",
+        "fanout=2",
+        "fanout=4",
+        "fanout=all",
+        "large=sync",
+        "large=no-fadvise",
+        "large=sync-range",
+        "large=double",
+        "reader_ensure_parent=off",
+        "io_uring=off,fanout=all,large=double,reader_ensure_parent=off",
+        "io_uring=off,fanout=2,large=sync-range,reader_ensure_parent=on",
+        "reader_ensure_parent=off,fanout=all,large=double",
+    ];
+
+    // Reference extraction with default config
+    let ref_target = tempdir().unwrap();
+    let ref_cli = Cli {
+        target: ref_target.path().to_path_buf(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "32M".to_string(),
+        workers: Some(4),
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+        ..Default::default()
+    };
+    let ref_mounts =
+        daetar::profiler::MountTable::discover(&ref_cli.target, ref_cli.io_profile).unwrap();
+    Extractor::new(&ref_cli, &budget, &ref_mounts, ExtractionStats::new())
+        .extract(std::io::Cursor::new(tar_bytes.clone()))
+        .unwrap();
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct EntryInfo {
+        kind: &'static str,
+        size: u64,
+        mode: u32,
+        mtime: i64,
+        symlink_target: Option<std::path::PathBuf>,
+        content: Option<Vec<u8>>,
+        ino: u64,
+    }
+
+    fn collect_tree(
+        base: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, EntryInfo> {
+        use std::os::unix::fs::MetadataExt;
+        let mut map = std::collections::BTreeMap::new();
+        let mut stack = vec![std::path::PathBuf::new()];
+
+        while let Some(rel) = stack.pop() {
+            let abs = base.join(&rel);
+            let read_dir = match std::fs::read_dir(&abs) {
+                Ok(rd) => rd,
+                Err(_) => continue,
+            };
+            for entry in read_dir {
+                let entry = entry.unwrap();
+                let child_rel = rel.join(entry.file_name());
+                let child_abs = base.join(&child_rel);
+                let meta = std::fs::symlink_metadata(&child_abs).unwrap();
+                let file_type = meta.file_type();
+
+                let (kind, size, symlink_target, bytes) = if file_type.is_symlink() {
+                    let target = std::fs::read_link(&child_abs).unwrap();
+                    ("symlink", 0, Some(target), None)
+                } else if file_type.is_dir() {
+                    stack.push(child_rel.clone());
+                    ("dir", 0, None, None)
+                } else {
+                    let content = std::fs::read(&child_abs).unwrap();
+                    ("file", meta.len(), None, Some(content))
+                };
+
+                map.insert(
+                    child_rel,
+                    EntryInfo {
+                        kind,
+                        size,
+                        mode: meta.mode() & 0o7777,
+                        mtime: meta.mtime(),
+                        symlink_target,
+                        content: bytes,
+                        ino: meta.ino(),
+                    },
+                );
+            }
+        }
+        map
+    }
+
+    fn check_trees(ref_dir: &std::path::Path, test_dir: &std::path::Path) {
+        let ref_entries = collect_tree(ref_dir);
+        let test_entries = collect_tree(test_dir);
+
+        // 1. Path set equality
+        let ref_paths: std::collections::BTreeSet<_> = ref_entries.keys().cloned().collect();
+        let test_paths: std::collections::BTreeSet<_> = test_entries.keys().cloned().collect();
+
+        let missing: Vec<_> = ref_paths.difference(&test_paths).collect();
+        let extra: Vec<_> = test_paths.difference(&ref_paths).collect();
+        if !missing.is_empty() || !extra.is_empty() {
+            panic!(
+                "Tree entries mismatch:\n  Missing in test: {missing:?}\n  Extra in test: {extra:?}"
+            );
+        }
+
+        // 2. Attributes comparison
+        for (path, ref_info) in &ref_entries {
+            let test_info = &test_entries[path];
+            assert_eq!(
+                ref_info.kind,
+                test_info.kind,
+                "Type mismatch at {}",
+                path.display()
+            );
+            assert_eq!(
+                ref_info.size,
+                test_info.size,
+                "Size mismatch at {}",
+                path.display()
+            );
+            assert_eq!(
+                ref_info.mode,
+                test_info.mode,
+                "Mode mismatch at {}",
+                path.display()
+            );
+            if ref_info.kind != "dir" {
+                assert_eq!(
+                    ref_info.mtime,
+                    test_info.mtime,
+                    "Mtime mismatch at {}",
+                    path.display()
+                );
+            }
+            assert_eq!(
+                ref_info.symlink_target,
+                test_info.symlink_target,
+                "Symlink target mismatch at {}",
+                path.display()
+            );
+            assert_eq!(
+                ref_info.content,
+                test_info.content,
+                "Content mismatch at {}",
+                path.display()
+            );
+        }
+
+        // 3. Hard-link groups comparison
+        let mut ref_inodes: std::collections::HashMap<u64, Vec<&std::path::PathBuf>> =
+            std::collections::HashMap::new();
+        for (p, info) in &ref_entries {
+            if info.kind == "file" {
+                ref_inodes.entry(info.ino).or_default().push(p);
+            }
+        }
+        for (_ino, group) in ref_inodes {
+            if group.len() > 1 {
+                let first_test_ino = test_entries[group[0]].ino;
+                for p in &group[1..] {
+                    assert_eq!(
+                        test_entries[*p].ino,
+                        first_test_ino,
+                        "Hard-link group split at {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+
+    for &cfg in &configs {
+        let test_target = tempdir().unwrap();
+        let exp = daetar::cli::parse_experiment(cfg).unwrap();
+        let cli = Cli {
+            target: test_target.path().to_path_buf(),
+            fat_symlinks: FatSymlinkPolicy::Error,
+            memory_limit: "32M".to_string(),
+            workers: Some(4),
+            io_profile: IoProfileMode::Auto,
+            stats: false,
+            experiment: exp,
+        };
+        let mounts = daetar::profiler::MountTable::discover(&cli.target, cli.io_profile).unwrap();
+        Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+            .extract(std::io::Cursor::new(tar_bytes.clone()))
+            .unwrap();
+
+        check_trees(ref_target.path(), test_target.path());
+    }
 }

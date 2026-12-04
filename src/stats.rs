@@ -136,6 +136,9 @@ pub struct ExtractionStats {
 
     pub input_meter: Option<Arc<InputMeter>>,
 
+    /// Active non-default benchmark experiments
+    pub experiment_desc: Option<String>,
+
     /// Worker threads actually used.
     pub workers: WorkerPlan,
 
@@ -183,6 +186,7 @@ impl ExtractionStats {
             reader_parent_cache_misses: 0,
 
             input_meter: None,
+            experiment_desc: None,
 
             workers: WorkerPlan::default(),
 
@@ -222,6 +226,9 @@ impl ExtractionStats {
         let _ = writeln!(out, "Active Mounts:          {}", mount_summary);
         let _ = writeln!(out, "Memory Budget:          {}", memory_limit_desc);
         let _ = writeln!(out, "Worker Threads:         {}", workers_summary);
+        if let Some(ref exp) = self.experiment_desc {
+            let _ = writeln!(out, "Experiment:             {}", exp);
+        }
 
         let _ = writeln!(out, "\nPhase Durations:");
         let _ = writeln!(out, "  Discovery & Setup:    {:?}", self.discovery_duration);

@@ -383,6 +383,7 @@ fn test_stress_many_files_in_directories() {
                 workers,
                 io_profile: IoProfileMode::Auto,
                 stats: false,
+                experiment: Default::default(),
             };
             let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
             let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();

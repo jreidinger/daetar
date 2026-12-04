@@ -58,7 +58,11 @@ impl<'a> ExtractSession<'a> {
         chunk_pool: Arc<ChunkPool>,
         workers: Workers,
     ) -> Self {
-        let fast_path = FastPathStreamer::new(Arc::clone(&root), budget.big_buffer_size);
+        let fast_path = FastPathStreamer::new(
+            Arc::clone(&root),
+            budget.big_buffer_size,
+            cli.experiment.large,
+        );
         Self {
             cli,
             budget,
@@ -263,7 +267,12 @@ impl<'a> ExtractSession<'a> {
                 ctx.entry_type.as_byte().escape_ascii()
             )));
         }
-        self.ensure_parent_once(&ctx.dest_path)?;
+
+        if self.cli.experiment.reader_ensure_parent
+            || ctx.size >= self.budget.big_buffer_size as u64
+        {
+            self.ensure_parent_once(&ctx.dest_path)?;
+        }
 
         if ctx.size >= self.budget.big_buffer_size as u64 {
             self.handle_large_file(ctx, entry)
