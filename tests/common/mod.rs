@@ -205,7 +205,6 @@ pub fn test_cli(target: &Path) -> Cli {
         workers: None,
         io_profile: IoProfileMode::Auto,
         stats: false,
-        experiment: Default::default(),
     }
 }
 

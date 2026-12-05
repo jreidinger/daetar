@@ -12,7 +12,7 @@
 Daetar is a streaming archive extractor designed to sit at the end of a Unix pipeline, reading an uncompressed `tar` stream from `stdin` and writing it to a target directory tree (`--target`). Unlike general-purpose archivers optimized for single-threaded POSIX tape/stream portability, Daetar adapts its I/O strategy and memory buffers to the underlying hardware and handles filesystem-specific edge cases required by modern Linux boot specifications.
 
 ### Primary Design Goals
-1. **Outperform GNU `tar` on Large OS Images:** Minimize wall-clock extraction time on multi-gigabyte rootfs archives by combining parallel worker pools, block pre-allocation, native Linux `io_uring` submission queues (without heavy async runtime overhead), and device-aware I/O tuning.
+1. **Outperform GNU `tar` on Large OS Images:** Minimize wall-clock extraction time on multi-gigabyte rootfs archives by combining parallel worker pools with directory-affinity routing, extent pre-allocation, vectored POSIX I/O, and device-aware concurrency tuning.
 2. **Multi-Mount & Hardware Awareness:** Inspect all mountpoints beneath `--target` (e.g., `/` on Btrfs/XFS, `/boot` on FAT32, `/var` on a separate volume) and tailor I/O concurrency and buffering per underlying block device.
 3. **Configurable FAT Symlink Handling:** Support Boot Loader Specification (BLS) layouts where `/boot` is formatted as FAT by providing configurable symlink fallback policies (`copy`, `skip`, `warn`, `error`) instead of failing unconditionally.
 4. **Adaptive & Configurable Memory Footprint:** Dynamically scale buffer pools and queue depths based on total/available system RAM by default (`auto`), while supporting an explicit memory limit (`--memory-limit`) for constrained or shared environments.
@@ -52,7 +52,7 @@ zstd -d -T0 os-image.tar.zst | daetar --target /mnt/target --memory-limit 128M
 
 ## 3. High-Level Architecture
 
-Because a `tar` stream on `stdin` is inherently sequential, Daetar separates **stream parsing** from **storage I/O** using a staged, multi-threaded pipeline backed by standard OS threads and direct `io_uring` queues (no Tokio runtime):
+Because a `tar` stream on `stdin` is inherently sequential, Daetar separates **stream parsing** from **storage I/O** using a staged, multi-threaded pipeline backed by standard OS threads and vectored POSIX I/O queues (no Tokio runtime):
 
 ```text
 [ Startup: Mount/Storage Profiler + Memory Budget Calculator (/proc/meminfo) ]
@@ -71,13 +71,13 @@ stdin (tar stream) ──► [ 1. Stream Reader & Path Sanitizer ]
                              │                                 └──► [ Rotary Channel ]   (bounded ~32)  ──► 2-4 Workers (HDD/NFS)
                              │
                              └──► (File >= Big Buffer) ─► [ Fast-Path Streamer ]
-                                                             │ (fallocate + double-buffered writes: io_uring or rotary)
+                                                             │ (fallocate + direct synchronous streaming)
                                                              ▼ (On EOF of file payload)
                                                           Dispatches FD + Metadata to matching Worker Channel
                                      │
                                      ▼ (On Stream EOF)
                        [ 2. Post-Extraction Finalizer ]
-                             ├──► Drain Worker Pools & Flush Rings
+                             ├──► Drain Worker Pools
                              ├──► Resolve Deferred FAT Symlinks (`copy` policy)
                              └──► Apply Deferred Directory Metadata (Reverse depth order)
 ```
@@ -95,7 +95,7 @@ In pre-partitioned installations, `--target` typically spans multiple mounted fi
    * `supports_fallocate`: `true` for local extent-based filesystems (`xfs`, `ext4`, `f2fs`, `tmpfs`); `false` for `btrfs` (where `fallocate` pre-allocates uncompressed extents and forces synchronous extent-tree metadata commits, defeating delayed allocation and transparent compression), `vfat`, network mounts, or any mount detected as rotational.
 3. **Block Device Inspection:** Resolves major:minor device numbers to `/sys/block/<dev>/queue/` attributes (`rotational`, `nr_requests`, `optimal_io_size`) to assign one of two I/O profiles per mountpoint:
    * **Loop Device Backing Resolution:** For virtual loop devices (`/dev/loopX`), inspects `/sys/block/loopX/loop/backing_file` and inspects the underlying physical host storage device to correctly detect rotational HDDs.
-   * **Parallel / High-IOPS Profile (NVMe, SSD, RAID 0):** Tasks are routed to the high-concurrency `ParallelTaskChannel` (serviced by $N_{\text{parallel}} = \text{clamp}(\text{num\_cpus} / 2, \ 2, \ 16)$ workers with thread-local `io_uring` rings). Sizing workers to $\text{num\_cpus} / 2$ leaves half of system CPU cores free for upstream multi-threaded decompressors (`zstd -d -T0`, `pigz`), preventing CPU oversubscription and cache-thrashing. Capping at 16 workers prevents VFS dentry lock contention (`inode->i_rwsem`) during `openat(O_CREAT)` while providing ample parallel CPU capacity for the 7–10 metadata syscalls (`fchown`, `fchmod`, `fsetxattr`, `futimens`) that execute fully in parallel on individual file inodes without holding parent directory locks. Enables `fallocate` pre-allocation, batched `writev`/`open`/`close` operations, and `io_uring`-driven double-buffered streaming for large files.
+   * **Parallel / High-IOPS Profile (NVMe, SSD, RAID 0):** Tasks are routed to the high-concurrency `ParallelTaskChannel` (serviced by $N_{\text{parallel}} = \text{clamp}(\text{num\_cpus} / 2, \ 2, \ 16)$ workers with directory-affinity routing and vectored POSIX I/O). Sizing workers to $\text{num\_cpus} / 2$ leaves half of system CPU cores free for upstream multi-threaded decompressors (`zstd -d -T0`, `pigz`), preventing CPU oversubscription and cache-thrashing. Capping at 16 workers prevents VFS dentry lock contention (`inode->i_rwsem`) during `openat(O_CREAT)` while providing ample parallel CPU capacity for the 7–10 metadata syscalls (`fchown`, `fchmod`, `fsetxattr`, `futimens`) that execute fully in parallel on individual file inodes without holding parent directory locks. Enables `fallocate` pre-allocation, batched `writev` operations, and synchronous streaming for large files.
    * **Sequential / High-Latency Profile (HDD `rotational=1`, RAID 5/6, NFS):** Tasks are routed to an isolated `RotaryTaskChannel` serviced strictly by **1 sequential writer thread**. On mechanical hard drives, writing multiple files concurrently causes severe actuator seek thrashing between cylinder tracks (collapsing throughput from 180 MB/s to < 10 MB/s and causing threads to sleep in `iowait`). A single dedicated sequential writer writes files contiguously down the disk cylinder without seeking, while the stream reader buffers ahead into the memory-budgeted chunk pool.
 4. **Longest-Prefix Routing:** Every archive entry path is matched against the mount table via longest-prefix lookup to select its target channel (`ParallelTaskChannel` or `RotaryTaskChannel`).
 
@@ -112,21 +112,18 @@ Instead of relying on a static hardcoded memory ceiling, Daetar computes a memor
   2. **Bounded Channel Depths:**
      * `ParallelTaskChannel`: Bounded depth (e.g., 256 descriptors, scaled to available RAM).
      * `RotaryTaskChannel`: Bounded depth (strictly capped at 16–32 descriptors to prevent excessive dirty buffer accumulation).
-  3. **Streaming I/O Buffer Sizes (Big Buffers) & Large-File Threshold:** Scales large-file fast-path and sequential HDD/NFS write buffers (e.g., from 512 KB on constrained hosts up to 8–16 MB on high-memory hosts). The memory manager allocates two alternating buffers per active stream to enable zero-stall **double buffering** (reading chunk $N+1$ from `stdin` into one buffer while chunk $N$ is actively written to storage via `io_uring` or a background writer thread). In the first iteration, this big buffer size also serves as the non-configurable threshold for classifying large files: files smaller than this size are buffered into worker pools, while files equal to or exceeding this size bypass worker queues to stream directly.
+  3. **Streaming I/O Buffer Sizes (Big Buffers) & Large-File Threshold:** Scales large-file fast-path and sequential HDD/NFS write buffers (e.g., from 512 KB on constrained hosts up to 8–16 MB on high-memory hosts). The memory manager allocates a reusable buffer per active stream. In the first iteration, this big buffer size also serves as the non-configurable threshold for classifying large files: files smaller than this size are buffered into worker pools, while files equal to or exceeding this size bypass worker queues to stream directly.
 
 ### 4.3 Stream Reader & Size-Aware Dispatcher (`dispatcher.rs`)
 The main thread sequentially reads `tar` headers (including GNU long-name and PAX extended headers) from `stdin`. In the first iteration, the threshold separating small and large files is not user-configurable and matches the big buffer (streaming I/O buffer) size computed by the memory manager.
 
-#### Queue & Ring Topology
-To eliminate cross-device bottlenecks and avoid ring lock contention, Daetar explicitly partitions userspace channels and kernel rings:
+#### Channel Topology
+To eliminate cross-device bottlenecks, Daetar explicitly partitions userspace channels:
 
 1. **Userspace Task Channels (`crossbeam-channel`):**
    * **`ParallelTaskChannel` (Depth ~256):** MPMC bounded channel feeding $N_{\text{parallel}} = \text{clamp}(\text{num\_cpus} / 2, \ 2, \ 16)$ parallel worker threads. Receives small-file tasks targeting NVMe/SSD mounts as well as large-file metadata/close finalization tasks.
    * **`RotaryTaskChannel` (Depth ~16–32, Conditional):** MPMC bounded channel instantiated only if at least one mount under `--target` is rotational (`rotational=1`) or network-backed. Feeds $N_{\text{rotary}} = \text{clamp}(\text{num\_cpus} / 4, \ 2, \ 4)$ rotary workers to parallelize syscall overhead across CPU cores and absorb directory inode seek delays without inducing directory lock convoys or dirty writeback throttling (`balance_dirty_pages`). If all mounts are NVMe/SSD, this channel is not spawned.
-2. **Kernel `io_uring` Rings:**
-   * **Main Thread Ring (Depth 2–4):** A private ring used exclusively by the main reader thread for zero-stall double-buffered streaming of large files on Parallel mounts (ping-ponging buffers between `stdin` reads and async SQE writes).
-   * **Parallel Worker Local Rings (Depth 32 each):** Every parallel worker thread owns an isolated, private `io_uring` instance for batched/vectored writes (`IORING_OP_WRITEV`) and closes. Eliminates all cross-thread mutex locking and SQ/CQ cache-line bouncing.
-   * **Rotary Workers:** Utilize standard blocking POSIX syscalls (`writev`, `fchown`, `fchmod`, `close`), bypassing `io_uring` overhead where the Linux page cache and block elevator schedulers (`mq-deadline`, `bfq`) optimize sequential block ordering.
+2. **POSIX Direct Vectored I/O:** All workers execute direct blocking POSIX syscalls (`writev`, `fchown`, `fchmod`, `close`), maximizing performance and avoiding async runtime / ring submission overhead.
 
 #### Payload Dispatching Rules
 
@@ -155,14 +152,15 @@ To eliminate cross-device bottlenecks and avoid ring lock contention, Daetar exp
   * **Self-Regulating Backpressure:** With pool capacity capped at ~2× Big Buffer, if workers or storage queues lag behind, available chunk tokens deplete and the reader naturally blocks on `stdin`, exerting upstream backpressure on `zstd -d` / `podman export` without exceeding the memory budget.
   * **Single-Pass Worker Execution:**
     * A worker dequeues the task and executes the entire file lifecycle atomically in a single pass:
-      1. Writes file payload: direct `write` / `IORING_OP_WRITE` for `Single`, or vectored `writev` / `IORING_OP_WRITEV` across chunk slices for `Multi` (zero payload reassembly or copying).
+      1. Writes file payload: direct `write` for `Single`, or vectored `writev` across chunk slices for `Multi` (zero payload reassembly or copying).
       2. Immediately applies file metadata (`fchown` → `fchmod` → `fsetxattr` → `futimens`).
       3. Closes the file descriptor (`close(fd)`).
       4. Returns the checked-out chunk handles back to the free slab pool in batch.
+  * **Design Note — Directory Affinity:** All entries within a single directory are assigned to the same worker thread (`parent_hash % num_workers`) to eliminate parent-directory lock contention (`i_rwsem`) and maximize parent-directory descriptor cache hits. A directory containing tens of thousands of files is written serially by a single worker. In benchmarks, an artificial flat directory of 50,000 files (W2) took ~0.91 s with strict affinity versus ~0.60 s when spread over two workers (`benchmarks/2026-12-04-ryzen5-7600-nvme-ext4/q4`, 8 workers). For typical hierarchical OS images, the effect is estimated at a few percent or less, so this trade-off is accepted to avoid lock contention regressions on realistic directory trees. A hot-directory spillover (spreading entries only after a directory file count exceeds a threshold) is a possible future enhancement.
 * **Large Files (`>= Big Buffer Threshold`, e.g., raw images, container layers, large binaries):**
-  * **Double-Buffered Zero-Overhead Fast-Path:** Bypasses worker queues for payload chunks to avoid unnecessary heap buffering.
+  * **Zero-Overhead Fast-Path:** Bypasses worker queues for payload chunks to avoid unnecessary heap buffering.
   * **Extent Pre-allocation:** If `supports_fallocate` is true on the target mount, invokes `fallocate` (`mode = 0`) for the declared header size to reserve contiguous extents and prevent fragmentation.
-  * **Double-Buffered Streaming Pipeline:** Alternates between two memory-budgeted big buffers. While buffer $A$ is actively being written to disk (via asynchronous `io_uring` SQEs on high-IOPS mounts, or via standard POSIX `write` on rotary/sequential mounts), the main thread concurrently reads the next chunk into buffer $B$ from `stdin`. This decouples pipe ingestion from storage I/O, preventing the upstream decompression pipeline (`zstd -d`, `pigz`) from stalling on disk write latency.
+  * **Synchronous Streaming Pipeline:** Streams payload chunks directly from `stdin` into the destination file via a single reusable big buffer, relying on standard OS page cache writeback.
   * **Offloaded Metadata & Non-Blocking `close()`:** When the final payload chunk is read from `stdin`, the stream reader does not wait for pending I/O flushes or call blocking metadata/close syscalls. Instead, it dispatches the open file descriptor along with its parsed metadata descriptor and completion handle to the target mount's worker channel. The worker awaits write completion, applies all file attributes in the strict kernel sequence, and calls `close(fd)` (absorbing any filesystem journal commit or delayed allocation latency). The stream reader immediately proceeds to the next `tar` header on `stdin`.
 
 ### 4.4 FAT Symlink Resolution Engine (`symlink.rs`)
@@ -200,8 +198,8 @@ When invoked with `--stats`, Daetar tracks high-resolution monotonic timestamps 
 #### Metrics Collected
 1. **Lifecycle Phase Breakdown & Durations:**
    * **Mount & Block Discovery:** Time spent scanning `/proc/self/mountinfo`, parsing `/sys/block/<dev>/queue` attributes, and calculating the memory budget.
-   * **Stream Extraction (Phase 1):** Wall-clock duration from first tar header ingestion to `stdin` EOF (encompasses stream parsing, path sanitization, small-file chunk checkout, and large-file double-buffered streaming).
-   * **Worker Drain & Ring Flush (Phase 2):** Time spent draining in-flight `ParallelTaskChannel` and `RotaryTaskChannel` queues and reaping pending `io_uring` completion queues.
+   * **Stream Extraction (Phase 1):** Wall-clock duration from first tar header ingestion to `stdin` EOF (encompasses stream parsing, path sanitization, small-file chunk checkout, and large-file streaming).
+   * **Worker Pool Drain (Phase 2):** Time spent awaiting completion of worker queues after stream EOF.
    * **Deferred FAT Symlink Copy (Phase 3):** Time spent resolving deferred symlink chains and copying file payloads onto FAT/ESP boot partitions.
    * **Deferred Directory Metadata (Phase 4):** Time spent traversing the directory metadata stack in reverse depth order to apply final `chown` → `chmod` → `setxattr` → `utimensat`.
    * **Total Elapsed Time:** Complete wall-clock runtime from process start to termination.
@@ -243,8 +241,7 @@ Pipeline Diagnostics:
 
 Worker Concurrency & Distribution:
   Files per Worker:     min 14780, median 14800, max 14825 (imbalance: 1.00x)
-  Write Backend:        5920 io_uring, 112500 POSIX (single-chunk files always use POSIX)
-  Parent Dir Cache:     Reader: 89400 hits / 14215 misses; Workers: 94100 hits / 24320 misses
+  Parent Dir Cache:     Reader (symlinks/large): 89400 hits / 14215 misses; Workers: 94100 hits / 24320 misses
 
 Ordering Synchronization:
   Ordering Barriers:    0 (0ns)
@@ -284,7 +281,7 @@ When an archive entry replaces a previously extracted path with a different entr
 **Decisions and rationale**
 
 * **Not delegating special entries to `tar::Entry::unpack`.** Verified against tar 0.4.46: it has no `mknod` support and turns FIFO/device entries into empty regular files without an error. `unpack_in` also validates parents by host-side `canonicalize`, which rejects chroot-style absolute links and bypasses the jail. Unknown types follow the crate's (and POSIX's) "treat as regular file" rule through our own file path instead.
-* **All filesystem access goes through `RootDir`.** A parent directory is resolved once (one `openat2`), its fd is cached per worker, and each file is created with a single `openat(fd, name, O_CREAT|O_EXCL|O_NOFOLLOW)`, so the jail adds no syscalls per file. Existing entries are replaced (`unlinkat`, recursive for directories, never following symlinks).
+* **All filesystem access goes through `RootDir`.** A parent directory is resolved once (one `openat2`), its fd is cached per worker, and each file is created with a single `openat(fd, name, O_CREAT|O_EXCL|O_NOFOLLOW)`, so the jail adds no syscalls per file. On real bare-metal hardware, the directory jail introduces no measurable overhead on standard directory trees. Furthermore, the stream reader resolves parent directories only for symlinks and large files, while small regular files rely on the worker cache. Existing entries are replaced (`unlinkat`, recursive for directories, never following symlinks).
 * **`openat2` is mandatory; there is no fallback.** A manual component-by-component resolver is exactly the code that hides TOCTOU bugs. `RootDir::open` panics with a "Linux 5.6+ required" message (also when a container seccomp profile blocks `openat2`).
 * **Dangling in-root symlinks fail, they do not escape.** `escape -> /host/path` resolves to `<target>/host/path`; if that does not exist, entries below the link error out.
 * **Header numeric fields follow GNU tar (`header.rs`).** Verified against GNU tar 1.35: an all-NUL/space `uid`/`gid`/`mode`/`mtime` is 0, garbage is an error. The `tar` crate rejects both, and the old `unwrap_or(0)` hid corruption. We read through the crate and treat a failure as 0 only when the raw field is blank. Garbage aborts with the entry and field named (GNU continues and exits 2; guessing a mode or owner would be a security risk). uid/gid are checked to fit 32 bits instead of being truncated with `as u32`.
@@ -307,7 +304,7 @@ When an archive entry replaces a previously extracted path with a different entr
 * **Tar Slip & Path Traversal Protection:** Archive paths are normalized lexically first; a path whose `..` components escape `--target` aborts extraction with a fatal security error. This is only a first line of defense (see 4.7): lexical checks cannot see symlinks created earlier in the same archive.
 * **Symlink Jail Enforcement:** All access to the target tree goes through `RootDir` (`rootfs.rs`), which resolves every path with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`. `..` and absolute symlinks are clamped to `--target` exactly as in a `chroot`, so legitimate rootfs links (`/bin -> usr/bin`) work and escapes are impossible. This also covers `--fat-symlinks=copy`: link targets are opened through the jail, so an archive symlink to `/etc/shadow` cannot read host files.
 * **Bounded & Adaptive Memory Usage:** Enforced via fixed-budget reusable buffer pools for small files and direct streaming for large files (`>= Big Buffer Threshold`), scaling automatically with host RAM (`auto`) or strictly honoring `--memory-limit`.
-* **Cross-Architecture Portability:** Avoids x86-only assumptions; builds cleanly on `x86_64`, `aarch64`, `riscv64`, `s390x`, and `ppc64le` (using `io-uring` with `bindgen` support where needed and clean syscall fallbacks).
+* **Cross-Architecture Portability:** Avoids x86-only assumptions; builds cleanly on `x86_64`, `aarch64`, `riscv64`, `s390x`, and `ppc64le`.
 
 ---
 
@@ -321,8 +318,10 @@ crossbeam-channel = "0.5"
 smallvec = { version = "1.13", features = ["union"] }
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "pipe"] }
-io-uring = { version = "0.7", features = ["bindgen"] }
-thiserror = "2.0"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.10"
 ```
 
 *(Note: Deliberately excludes `tokio` and heavy async runtimes to keep binary size small, startup instantaneous, and scheduling deterministic across all supported architectures.)*
@@ -334,7 +333,7 @@ thiserror = "2.0"
 ### Implementation Phases
 1. **Phase 1 — Core Pipeline, Memory Manager & Security:** CLI parser (`--target`, `--memory-limit`, `--stats`), `/proc/meminfo` memory budgeter, path sanitizer, sequential `tar` extraction, exact file/directory metadata ordering (`chown` → `chmod` → `xattr` → `utimens`), and telemetry/stats reporting.
 2. **Phase 2 — Multi-Mount Profiler & FAT Symlinks:** `/proc/self/mountinfo` + `/sys/block` detection, longest-prefix mount routing, and `--fat-symlinks=copy|skip|warn|error` with post-extraction copy resolution.
-3. **Phase 3 — Parallel Workers, `io_uring` & Fast-Path:** Memory-budgeted worker pool for small files (`< Big Buffer Threshold`) on high-IOPS mounts, `fallocate` + double-buffered streaming for large files (`>= Big Buffer Threshold`) with `io_uring` or background rotary writer threads, worker-offloaded metadata and `close()` handling, and standalone `io-uring` submission queue optimization.
+3. **Phase 3 — Parallel Workers & Fast-Path:** Memory-budgeted worker pool for small files (`< Big Buffer Threshold`) on high-IOPS mounts with directory-affinity routing and vectored POSIX I/O, `fallocate` + synchronous streaming for large files (`>= Big Buffer Threshold`), and worker-offloaded metadata and `close()` handling.
 
 ### Verification & Benchmarking
 * **Functional Suite:** Extract a real openSUSE MicroOS / SLES rootfs tarball onto a two-partition loop setup (`/` on Btrfs, `/boot` on `vfat`) with `--fat-symlinks=copy`; verify bootability, SELinux labels (`getfattr -d -m -`), capabilities (`getcap`), directory `mtime` fidelity, and Tar Slip rejection tests.

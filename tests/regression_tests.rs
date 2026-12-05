@@ -74,7 +74,7 @@ fn failed_worker_returns_queued_chunks() {
     let pool = ChunkPool::new(16, 64 * 1024);
     let root = Arc::new(daetar::rootfs::RootDir::open(dir.path()).unwrap());
     let ops = Arc::new(OpCounters::default());
-    let (workers, txs) = WorkerPool::spawn(1, 16, root, false, ops);
+    let (workers, txs) = WorkerPool::spawn(1, 16, root, ops);
 
     let meta = || FileMetadata {
         uid: 0,
@@ -133,7 +133,10 @@ fn failed_worker_surfaces_real_error_through_extractor() {
         msg.contains("blocker") || msg.contains("child.txt"),
         "error message should name the offending path: {msg}"
     );
-    assert_eq!(failure.raw_os_error(), Some(libc::ENOTDIR));
+    assert_eq!(
+        failure.raw_os_error(),
+        Some(rustix::io::Errno::NOTDIR.raw_os_error())
+    );
 }
 
 #[test]
@@ -383,7 +386,6 @@ fn test_stress_many_files_in_directories() {
                 workers,
                 io_profile: IoProfileMode::Auto,
                 stats: false,
-                experiment: Default::default(),
             };
             let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
             let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
@@ -405,4 +407,145 @@ fn test_stress_many_files_in_directories() {
             );
         }
     }
+}
+
+#[test]
+fn test_nested_small_files_without_directory_entries() {
+    let tar_bytes = TarBuilder::new()
+        .file("a/b/c/f.txt", b"nested payload\n", 0o644)
+        .file("x/y/z/w/f2.txt", b"deeper payload\n", 0o644)
+        .build();
+
+    let target = tempdir().unwrap();
+    let cli = Cli {
+        target: target.path().to_path_buf(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "auto".to_string(),
+        workers: Some(2),
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    };
+    let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+    let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
+    Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+        .extract(std::io::Cursor::new(tar_bytes))
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(target.path().join("a/b/c/f.txt")).unwrap(),
+        b"nested payload\n"
+    );
+    assert_eq!(
+        std::fs::read(target.path().join("x/y/z/w/f2.txt")).unwrap(),
+        b"deeper payload\n"
+    );
+}
+
+#[test]
+fn test_small_file_blocked_parent_fails_cleanly() {
+    let tar_bytes = TarBuilder::new()
+        .file("blocked", b"regular file blocking directory\n", 0o644)
+        .file("blocked/child.txt", b"should fail\n", 0o644)
+        .build();
+
+    let target = tempdir().unwrap();
+    let cli = Cli {
+        target: target.path().to_path_buf(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "auto".to_string(),
+        workers: Some(2),
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    };
+    let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+    let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
+    let res = Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+        .extract(std::io::Cursor::new(tar_bytes));
+
+    let err = res.unwrap_err();
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("blocked/child.txt") || err_str.contains("blocked"),
+        "error must carry offending path: {err_str}"
+    );
+}
+
+#[test]
+fn test_small_file_replaced_paths_file_then_dir_and_reverse() {
+    let tar_bytes = TarBuilder::new()
+        // File replaced by directory
+        .file("file_to_dir", b"initial file\n", 0o644)
+        .dir("file_to_dir", 0o755)
+        .file("file_to_dir/sub.txt", b"subfile\n", 0o644)
+        // Directory replaced by file
+        .dir("dir_to_file", 0o755)
+        .file("dir_to_file", b"new file replacing dir\n", 0o644)
+        .build();
+
+    let target = tempdir().unwrap();
+    let cli = Cli {
+        target: target.path().to_path_buf(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "auto".to_string(),
+        workers: Some(2),
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    };
+    let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
+    let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
+    Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+        .extract(std::io::Cursor::new(tar_bytes))
+        .unwrap();
+
+    assert!(target.path().join("file_to_dir").is_dir());
+    assert_eq!(
+        std::fs::read(target.path().join("file_to_dir/sub.txt")).unwrap(),
+        b"subfile\n"
+    );
+    assert!(target.path().join("dir_to_file").is_file());
+    assert_eq!(
+        std::fs::read(target.path().join("dir_to_file")).unwrap(),
+        b"new file replacing dir\n"
+    );
+}
+
+#[test]
+fn test_symlink_and_large_file_nested_without_directory_entries() {
+    let budget = MemoryBudget::compute("32M").unwrap();
+    let large_size = budget.big_buffer_size + 1024;
+    let large_payload = vec![0x99u8; large_size];
+
+    let tar_bytes = TarBuilder::new()
+        .symlink("nested/sym/target.txt", "nonexistent_target")
+        .file("nested/large/big.bin", &large_payload, 0o644)
+        .build();
+
+    let target = tempdir().unwrap();
+    let cli = Cli {
+        target: target.path().to_path_buf(),
+        fat_symlinks: FatSymlinkPolicy::Error,
+        memory_limit: "32M".to_string(),
+        workers: Some(2),
+        io_profile: IoProfileMode::Auto,
+        stats: false,
+    };
+    let mounts = MountTable::discover(&cli.target, cli.io_profile).unwrap();
+    Extractor::new(&cli, &budget, &mounts, ExtractionStats::new())
+        .extract(std::io::Cursor::new(tar_bytes))
+        .unwrap();
+
+    let sym_path = target.path().join("nested/sym/target.txt");
+    assert!(sym_path.is_symlink());
+    assert_eq!(
+        std::fs::read_link(&sym_path).unwrap(),
+        std::path::PathBuf::from("nonexistent_target")
+    );
+
+    let large_path = target.path().join("nested/large/big.bin");
+    assert!(large_path.is_file());
+    assert_eq!(
+        std::fs::metadata(&large_path).unwrap().len(),
+        large_size as u64
+    );
+    assert_eq!(std::fs::read(&large_path).unwrap(), large_payload);
 }

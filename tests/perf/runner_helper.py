@@ -45,8 +45,6 @@ def parse_duration_ms(val_str: str) -> float:
 def parse_telemetry(stderr_text: str):
     """Extracts telemetry metrics from Daetar --stats output."""
     imbalance = 1.0
-    io_uring_writes = 0
-    posix_writes = 0
     ordering_syncs = 0
     storage_wait_ms = 0.0
     input_wait_ms = 0.0
@@ -57,12 +55,6 @@ def parse_telemetry(stderr_text: str):
             m = re.search(r"imbalance:\s*([0-9.]+)x?", line)
             if m:
                 imbalance = float(m.group(1))
-        elif line.startswith("Write Backend:"):
-            # e.g., "Write Backend: 3200 io_uring, 61772 POSIX"
-            m = re.search(r"([0-9]+)\s+io_uring,\s+([0-9]+)\s+POSIX", line)
-            if m:
-                io_uring_writes = int(m.group(1))
-                posix_writes = int(m.group(2))
         elif line.startswith("Ordering Barriers:"):
             # e.g., "Ordering Barriers: 0 (0ns)"
             m = re.search(r"Ordering Barriers:\s*([0-9]+)", line)
@@ -81,8 +73,6 @@ def parse_telemetry(stderr_text: str):
 
     return {
         "imbalance": imbalance,
-        "io_uring_writes": io_uring_writes,
-        "posix_writes": posix_writes,
         "ordering_syncs": ordering_syncs,
         "storage_wait_ms": storage_wait_ms,
         "input_wait_ms": input_wait_ms,
@@ -153,8 +143,7 @@ def main():
     print(
         f"{res['exit_code']},{res['wall_sec']:.6f},{res['user_sec']:.6f},{res['sys_sec']:.6f},"
         f"{res['max_rss_kb']},{res['sync_sec']:.6f},{res['imbalance']:.2f},"
-        f"{res['io_uring_writes']},{res['posix_writes']},{res['ordering_syncs']},"
-        f"{res['storage_wait_ms']:.3f},{res['input_wait_ms']:.3f},{res['input_share']}"
+        f"{res['ordering_syncs']},{res['storage_wait_ms']:.3f},{res['input_wait_ms']:.3f},{res['input_share']}"
     )
 
 

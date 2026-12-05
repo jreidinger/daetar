@@ -661,7 +661,10 @@ mod tests {
                 .file_type()
                 .is_char_device());
         } else {
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(
+                result.unwrap_err().raw_os_error(),
+                Some(rustix::io::Errno::PERM.raw_os_error())
+            );
         }
     }
 

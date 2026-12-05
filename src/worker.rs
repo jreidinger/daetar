@@ -2,7 +2,6 @@ use crossbeam_channel::{bounded, Sender};
 use std::fs::File;
 use std::io::{IoSlice, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -70,160 +69,21 @@ fn create_file_cached(
     }
 }
 
-/// `user_data` of the single request that is ever in flight on a worker ring.
-const WRITEV_TOKEN: u64 = 1;
-
-/// How a ring write attempt ended without the payload being fully written.
-enum RingOutcome {
-    /// The whole payload was written.
-    Done,
-    /// Nothing is in flight; the caller should redo the write with plain syscalls.
-    Fallback,
-    /// A real I/O error reported by the kernel for this write.
-    Failed(std::io::Error),
-    /// The ring is in an unknown state (a request may still be pending); stop using it.
-    Broken,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteBackend {
-    IoUring,
-    Posix,
-}
-
-/// Per-worker `io_uring` used for vectored writes of multi-chunk files.
-///
-/// Only one request is ever outstanding: it is submitted and waited for before returning, so
-/// the buffers it references (the iovec array and the pool chunks) outlive the kernel's use.
-pub struct WorkerRing {
-    ring: Option<io_uring::IoUring>,
-}
-
-impl WorkerRing {
-    /// Creates a ring of `depth` entries; without kernel support the ring is simply absent and
-    /// writes use plain `writev`.
-    pub fn try_new(depth: u32) -> Self {
-        Self {
-            ring: io_uring::IoUring::new(depth).ok(),
+/// Writes all `slices` using vectored writes, handling short writes by advancing slices.
+pub fn write_all_vectored<W: Write>(writer: &mut W, slices: &[&[u8]]) -> std::io::Result<()> {
+    let mut io_slices: Vec<IoSlice<'_>> = slices.iter().map(|s| IoSlice::new(s)).collect();
+    let mut remaining = io_slices.as_mut_slice();
+    while !remaining.is_empty() {
+        let n = writer.write_vectored(remaining)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "Vectored write wrote 0 bytes",
+            ));
         }
+        IoSlice::advance_slices(&mut remaining, n);
     }
-
-    /// A ring-less instance that always uses plain `writev`.
-    pub fn disabled() -> Self {
-        Self { ring: None }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.ring.is_some()
-    }
-
-    /// Writes all `slices` to the start of `file` (a freshly created, empty file).
-    /// Returns which backend performed the write.
-    pub fn write_vectored(
-        &mut self,
-        file: &mut File,
-        slices: &[&[u8]],
-    ) -> std::io::Result<WriteBackend> {
-        let total: usize = slices.iter().map(|s| s.len()).sum();
-        if total == 0 {
-            return Ok(WriteBackend::Posix);
-        }
-
-        // Must stay alive until the kernel is done with the request, i.e. past `Broken` handling.
-        let mut iovecs: Vec<libc::iovec> = slices
-            .iter()
-            .map(|s| libc::iovec {
-                iov_base: s.as_ptr() as *mut libc::c_void,
-                iov_len: s.len(),
-            })
-            .collect();
-
-        if let Some(ring) = self.ring.as_mut() {
-            match Self::submit_writev(ring, file, &mut iovecs, total) {
-                RingOutcome::Done => return Ok(WriteBackend::IoUring),
-                RingOutcome::Failed(e) => return Err(e),
-                RingOutcome::Fallback => {}
-                // Closing the ring discards a request the kernel has not picked up yet, so a
-                // late write into a recycled chunk or fd cannot happen. `iovecs` is still alive.
-                RingOutcome::Broken => self.ring = None,
-            }
-        }
-        drop(iovecs);
-
-        // Plain POSIX path. A short ring write leaves the file offset at 0 (the ring uses an
-        // explicit offset), so rewriting everything from the start is correct, if rare.
-        let mut io_slices: Vec<IoSlice<'_>> = slices.iter().map(|s| IoSlice::new(s)).collect();
-        let mut remaining = io_slices.as_mut_slice();
-        while !remaining.is_empty() {
-            let n = file.write_vectored(remaining)?;
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "Vectored write wrote 0 bytes",
-                ));
-            }
-            IoSlice::advance_slices(&mut remaining, n);
-        }
-        Ok(WriteBackend::Posix)
-    }
-
-    fn submit_writev(
-        ring: &mut io_uring::IoUring,
-        file: &File,
-        iovecs: &mut [libc::iovec],
-        total: usize,
-    ) -> RingOutcome {
-        // Leftover completions would be misattributed to this write.
-        if ring.completion().next().is_some() {
-            return RingOutcome::Broken;
-        }
-
-        let entry = io_uring::opcode::Writev::new(
-            io_uring::types::Fd(file.as_raw_fd()),
-            iovecs.as_mut_ptr() as *const _,
-            iovecs.len() as _,
-        )
-        .build()
-        .user_data(WRITEV_TOKEN);
-
-        // SAFETY: `iovecs` and the memory it points to stay valid and unmodified until this
-        // function has seen the completion (below) or the caller has closed the ring.
-        if unsafe { ring.submission().push(&entry) }.is_err() {
-            return RingOutcome::Fallback; // submission queue full: nothing was queued
-        }
-
-        loop {
-            match ring.submit_and_wait(1) {
-                Ok(_) => break,
-                // Interrupted while waiting; the request is already submitted, so just wait again.
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                // The request may or may not have been consumed: do not trust this ring anymore.
-                Err(_) => return RingOutcome::Broken,
-            }
-        }
-
-        let Some(cqe) = ring.completion().next() else {
-            return RingOutcome::Broken;
-        };
-        if cqe.user_data() != WRITEV_TOKEN {
-            return RingOutcome::Broken;
-        }
-
-        match cqe.result() {
-            n if n >= 0 && n as usize == total => RingOutcome::Done,
-            // Short write: let the POSIX path redo it from the start.
-            n if n >= 0 => RingOutcome::Fallback,
-            n => {
-                let err = std::io::Error::from_raw_os_error(-n);
-                match err.kind() {
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => {
-                        RingOutcome::Fallback
-                    }
-                    _ => RingOutcome::Failed(err),
-                }
-            }
-        }
-    }
+    Ok(())
 }
 
 struct WorkerErrorSlot {
@@ -269,7 +129,6 @@ impl WorkerPool {
         worker_count: usize,
         channel_depth: usize,
         root: Arc<RootDir>,
-        enable_io_uring: bool,
         ops: Arc<crate::stats::OpCounters>,
     ) -> (Self, Vec<Sender<ExtractTask>>) {
         let slot = Arc::new(WorkerErrorSlot::new());
@@ -285,12 +144,6 @@ impl WorkerPool {
 
             let handle = thread::spawn(move || -> WorkerStats {
                 let mut stats = WorkerStats::default();
-                let mut worker_ring = if enable_io_uring {
-                    WorkerRing::try_new(32)
-                } else {
-                    WorkerRing::disabled()
-                };
-
                 let mut dir_cache: Option<ParentDirCache> = None;
 
                 while let Ok(task) = rx.recv() {
@@ -341,48 +194,30 @@ impl WorkerPool {
                             // Write payload:
                             // For Single payload (~95% of files), write directly from the slab slice.
                             // Zero heap allocations, zero iovec setup overhead!
-                            let write_res: std::result::Result<Option<WriteBackend>, Error> =
-                                match &payload {
-                                    TaskPayload::Empty => Ok(None),
-                                    TaskPayload::Single(chunk) => file
-                                        .write_all(chunk.as_slice())
-                                        .and_then(|_| file.flush())
-                                        .map(|_| Some(WriteBackend::Posix))
-                                        .map_err(|e| {
-                                            Error::io("write payload", Some(dest_path.clone()), e)
-                                        }),
-                                    TaskPayload::Multi(chunks) => {
-                                        let slices: Vec<&[u8]> =
-                                            chunks.iter().map(|c| c.as_slice()).collect();
-                                        worker_ring
-                                            .write_vectored(&mut file, &slices)
-                                            .and_then(|backend| file.flush().map(|_| Some(backend)))
-                                            .map_err(|e| {
-                                                Error::io(
-                                                    "write payload",
-                                                    Some(dest_path.clone()),
-                                                    e,
-                                                )
-                                            })
-                                    }
-                                };
-
-                            let backend = match write_res {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    slot.record(e);
-                                    continue;
+                            let write_res: std::result::Result<(), Error> = match &payload {
+                                TaskPayload::Empty => Ok(()),
+                                TaskPayload::Single(chunk) => {
+                                    file.write_all(chunk.as_slice()).map_err(|e| {
+                                        Error::io("write payload", Some(dest_path.clone()), e)
+                                    })
+                                }
+                                TaskPayload::Multi(chunks) => {
+                                    let slices: Vec<&[u8]> =
+                                        chunks.iter().map(|c| c.as_slice()).collect();
+                                    write_all_vectored(&mut file, &slices).map_err(|e| {
+                                        Error::io("write payload", Some(dest_path.clone()), e)
+                                    })
                                 }
                             };
+
+                            if let Err(e) = write_res {
+                                slot.record(e);
+                                continue;
+                            }
 
                             stats.files_handled += 1;
                             stats.bytes_written += payload_len as u64;
                             op_counters.write_ops.fetch_add(1, Ordering::Relaxed);
-                            match backend {
-                                Some(WriteBackend::IoUring) => stats.io_uring_writes += 1,
-                                Some(WriteBackend::Posix) => stats.posix_writes += 1,
-                                None => {}
-                            }
 
                             // Return the chunks to the pool before the (slower) metadata syscalls.
                             drop(payload);
@@ -485,8 +320,104 @@ mod tests {
     use crate::task::TaskPayload;
     use crate::timestamp::Timestamp;
     use std::collections::HashMap;
-    use std::io::Read;
     use tempfile::tempdir;
+
+    struct ShortWriter<W> {
+        inner: W,
+        max_chunk: usize,
+    }
+
+    impl<W: Write> Write for ShortWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.max_chunk);
+            self.inner.write(&buf[..n])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    struct ZeroWriter;
+
+    impl Write for ZeroWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_write_all_vectored_counter_pattern() {
+        let mut buf = Vec::new();
+        let slice1 = [1u8, 2, 3];
+        let slice2 = [4u8, 5, 6, 7];
+        let slice3 = [8u8, 9];
+        let slices = [&slice1[..], &slice2[..], &slice3[..]];
+        write_all_vectored(&mut buf, &slices).unwrap();
+        assert_eq!(buf, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn test_write_all_vectored_short_write_advances() {
+        let mut target = Vec::new();
+        let mut short = ShortWriter {
+            inner: &mut target,
+            max_chunk: 3,
+        };
+        let s1 = b"hello ";
+        let s2 = b"world!";
+        write_all_vectored(&mut short, &[s1, s2]).unwrap();
+        assert_eq!(target, b"hello world!");
+    }
+
+    #[test]
+    fn test_write_all_vectored_zero_write_errors() {
+        let mut w = ZeroWriter;
+        let err = write_all_vectored(&mut w, &[b"data"]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn test_worker_pool_multi_chunk_counter_pattern() {
+        let dir = tempdir().unwrap();
+        let target_file = dir.path().join("multi_chunk_test.bin");
+        let chunk_pool = ChunkPool::new(8, 64 * 1024);
+        let mut c1 = chunk_pool.checkout();
+        c1.as_mut_slice()[..4].copy_from_slice(&1u32.to_le_bytes());
+        c1.set_len(4);
+        let mut c2 = chunk_pool.checkout();
+        c2.as_mut_slice()[..4].copy_from_slice(&2u32.to_le_bytes());
+        c2.set_len(4);
+
+        let ops = Arc::new(crate::stats::OpCounters::default());
+        let root = Arc::new(RootDir::open(dir.path()).unwrap());
+        let (pool, txs) = WorkerPool::spawn(1, 16, root, ops);
+
+        let task = ExtractTask::SmallFile {
+            dest_path: target_file.clone(),
+            payload: TaskPayload::Multi(smallvec::smallvec![c1, c2]),
+            metadata: FileMetadata {
+                uid: 1000,
+                gid: 1000,
+                mode: 0o644,
+                mtime: Timestamp::from_secs(1700000000),
+                xattrs: HashMap::new(),
+                policy: Default::default(),
+            },
+        };
+        txs[0].send(task).unwrap();
+        drop(txs);
+        pool.drain().unwrap();
+
+        assert_eq!(std::fs::metadata(&target_file).unwrap().len(), 8);
+        let bytes = std::fs::read(&target_file).unwrap();
+        assert_eq!(&bytes[0..4], &1u32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &2u32.to_le_bytes());
+    }
 
     #[test]
     fn test_worker_pool_execution() {
@@ -499,7 +430,7 @@ mod tests {
         chunk.set_len(11);
         let ops = Arc::new(crate::stats::OpCounters::default());
         let root = Arc::new(RootDir::open(dir.path()).unwrap());
-        let (pool, txs) = WorkerPool::spawn(2, 16, root, false, ops);
+        let (pool, txs) = WorkerPool::spawn(2, 16, root, ops);
 
         let task = ExtractTask::SmallFile {
             dest_path: target_file.clone(),
@@ -531,7 +462,7 @@ mod tests {
         let chunk_pool = ChunkPool::new(16, 64 * 1024);
         let ops = Arc::new(crate::stats::OpCounters::default());
         let root = Arc::new(RootDir::open(dir.path()).unwrap());
-        let (pool, txs) = WorkerPool::spawn(3, 16, root, false, ops.clone());
+        let (pool, txs) = WorkerPool::spawn(3, 16, root, ops.clone());
 
         for i in 0..6 {
             let target_file = dir.path().join(format!("file_{i}.txt"));
@@ -582,96 +513,6 @@ mod tests {
         assert_eq!(ops.write_ops.load(Ordering::Relaxed), 6);
     }
 
-    /// Distinct slices of uneven sizes, so a dropped, duplicated or reordered one is detected.
-    fn sample_slices() -> Vec<Vec<u8>> {
-        (0..5u8)
-            .map(|i| vec![i + 1; 1000 + 4096 * i as usize])
-            .collect()
-    }
-
-    fn check_write(ring: &mut WorkerRing) -> WriteBackend {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("vectored");
-        let mut file = File::create(&path).unwrap();
-        let data = sample_slices();
-        let slices: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
-
-        let backend = ring.write_vectored(&mut file, &slices).unwrap();
-        drop(file);
-
-        let mut written = Vec::new();
-        File::open(&path)
-            .unwrap()
-            .read_to_end(&mut written)
-            .unwrap();
-        assert_eq!(written, data.concat());
-        backend
-    }
-
-    #[test]
-    fn vectored_write_through_ring_is_complete() {
-        let mut ring = WorkerRing::try_new(8);
-        if ring.is_enabled() {
-            let b1 = check_write(&mut ring);
-            assert_eq!(b1, WriteBackend::IoUring);
-            let b2 = check_write(&mut ring);
-            assert_eq!(b2, WriteBackend::IoUring);
-        } else {
-            println!("skipping io_uring check: io_uring unavailable in environment");
-            let b = check_write(&mut ring);
-            assert_eq!(b, WriteBackend::Posix);
-        }
-    }
-
-    #[test]
-    fn vectored_write_without_ring_is_complete() {
-        let b = check_write(&mut WorkerRing::disabled());
-        assert_eq!(b, WriteBackend::Posix);
-    }
-
-    #[test]
-    fn ring_outcome_fallback_and_broken_map_to_posix() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("fallback");
-        let mut file = File::create(&path).unwrap();
-        let data = [b"hello fallback"];
-        let slices: Vec<&[u8]> = data.iter().map(|s| &s[..]).collect();
-
-        let mut ring = WorkerRing::disabled();
-        let backend = ring.write_vectored(&mut file, &slices).unwrap();
-        assert_eq!(backend, WriteBackend::Posix);
-    }
-
-    #[test]
-    fn empty_vectored_write_is_a_noop() {
-        let dir = tempdir().unwrap();
-        let mut file = File::create(dir.path().join("empty")).unwrap();
-        WorkerRing::try_new(8)
-            .write_vectored(&mut file, &[])
-            .unwrap();
-        WorkerRing::try_new(8)
-            .write_vectored(&mut file, &[b""])
-            .unwrap();
-    }
-
-    #[test]
-    fn vectored_write_error_is_reported_not_retried_silently() {
-        // A read-only descriptor makes the kernel reject the write (EBADF).
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("ro");
-        std::fs::write(&path, b"x").unwrap();
-        let mut file = File::open(&path).unwrap();
-        let slices: Vec<&[u8]> = vec![b"abc", b"def"];
-
-        assert!(WorkerRing::try_new(8)
-            .write_vectored(&mut file, &slices)
-            .is_err());
-        assert!(WorkerRing::disabled()
-            .write_vectored(&mut file, &slices)
-            .is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"x");
-    }
-
     #[test]
     fn worker_error_slot_behavior() {
         let slot = WorkerErrorSlot::new();
@@ -681,12 +522,12 @@ mod tests {
         let err1 = Error::io(
             "first op",
             Some(PathBuf::from("first/path")),
-            std::io::Error::from_raw_os_error(libc::EACCES),
+            std::io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error()),
         );
         let err2 = Error::io(
             "second op",
             Some(PathBuf::from("second/path")),
-            std::io::Error::from_raw_os_error(libc::ENOENT),
+            std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error()),
         );
 
         slot.record(err1);
@@ -698,7 +539,10 @@ mod tests {
 
         let taken = slot.take().expect("error must be present");
         assert!(taken.to_string().contains("first/path"));
-        assert_eq!(taken.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(
+            taken.raw_os_error(),
+            Some(rustix::io::Errno::ACCESS.raw_os_error())
+        );
 
         // take() returns it once
         assert!(slot.take().is_none());
@@ -714,7 +558,7 @@ mod tests {
 
         let root = Arc::new(RootDir::open(dir.path()).unwrap());
         let ops = Arc::new(crate::stats::OpCounters::default());
-        let (pool, txs) = WorkerPool::spawn(1, 16, root, false, ops);
+        let (pool, txs) = WorkerPool::spawn(1, 16, root, ops);
 
         let target_file = blocker.join("child.txt");
         let task = ExtractTask::SmallFile {
@@ -739,7 +583,10 @@ mod tests {
             err.to_string().contains("child.txt") || err.to_string().contains("blocker"),
             "error should name offending path: {err}"
         );
-        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::NOTDIR.raw_os_error())
+        );
     }
 
     #[test]
@@ -755,7 +602,7 @@ mod tests {
 
         let root = Arc::new(RootDir::open(dir.path()).unwrap());
         let ops = Arc::new(crate::stats::OpCounters::default());
-        let (pool, txs) = WorkerPool::spawn(1, 16, root, false, ops);
+        let (pool, txs) = WorkerPool::spawn(1, 16, root, ops);
 
         // Chown to another user with Strict policy will fail with EPERM when not root
         let metadata = FileMetadata {
@@ -777,7 +624,10 @@ mod tests {
         drop(txs);
 
         let err = pool.drain().unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::PERM.raw_os_error())
+        );
         assert!(
             err.to_string().contains("big_file.dat"),
             "error should contain destination path: {err}"

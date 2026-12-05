@@ -46,9 +46,10 @@ impl PermissionPolicy {
 
     /// True if an error with this `errno` should be ignored.
     fn tolerates(self, errno: i32) -> bool {
-        errno == libc::ENOTSUP
-            || errno == libc::EOPNOTSUPP
-            || (errno == libc::EPERM && self == PermissionPolicy::Tolerant)
+        let err = rustix::io::Errno::from_raw_os_error(errno);
+        err == rustix::io::Errno::NOTSUP
+            || err == rustix::io::Errno::OPNOTSUPP
+            || (err == rustix::io::Errno::PERM && self == PermissionPolicy::Tolerant)
     }
 }
 
@@ -269,8 +270,10 @@ pub fn apply_deferred_directory_metadata(root: &RootDir, mut dirs: Vec<DirMetada
             Ok(fd) => fd,
             Err(e)
                 if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::ELOOP)
+                    e.raw_os_error().map(rustix::io::Errno::from_raw_os_error),
+                    Some(rustix::io::Errno::NOENT)
+                        | Some(rustix::io::Errno::NOTDIR)
+                        | Some(rustix::io::Errno::LOOP)
                 ) =>
             {
                 continue
@@ -474,7 +477,10 @@ mod tests {
         apply_file_metadata(&file, &meta, None).expect("tolerant policy ignores EPERM");
         meta.policy = PermissionPolicy::Strict;
         let err = apply_file_metadata(&file, &meta, None).expect_err("strict policy reports EPERM");
-        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::PERM.raw_os_error())
+        );
     }
 
     #[test]
@@ -484,10 +490,10 @@ mod tests {
             PermissionPolicy::Tolerant
         );
         // ENOTSUP is never fatal; EPERM only under Strict.
-        assert!(PermissionPolicy::Strict.tolerates(libc::ENOTSUP));
-        assert!(!PermissionPolicy::Strict.tolerates(libc::EPERM));
-        assert!(PermissionPolicy::Tolerant.tolerates(libc::EPERM));
-        assert!(!PermissionPolicy::Tolerant.tolerates(libc::EIO));
+        assert!(PermissionPolicy::Strict.tolerates(rustix::io::Errno::NOTSUP.raw_os_error()));
+        assert!(!PermissionPolicy::Strict.tolerates(rustix::io::Errno::PERM.raw_os_error()));
+        assert!(PermissionPolicy::Tolerant.tolerates(rustix::io::Errno::PERM.raw_os_error()));
+        assert!(!PermissionPolicy::Tolerant.tolerates(rustix::io::Errno::IO.raw_os_error()));
     }
 
     #[test]

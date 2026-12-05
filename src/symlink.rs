@@ -204,7 +204,10 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::NOENT.raw_os_error())
+        );
         let link_str = boot_dir.join("vmlinuz").display().to_string();
         let target_str = "nonexistent-kernel";
         let msg = err.to_string();

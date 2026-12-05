@@ -26,7 +26,6 @@ fn main() -> ExitCode {
 
     let mut cli = Cli::parse();
     let mut stats = ExtractionStats::new();
-    stats.experiment_desc = cli.experiment.to_string_non_default();
     let meter = std::sync::Arc::new(daetar::stats::InputMeter::new());
     stats.input_meter = Some(std::sync::Arc::clone(&meter));
 

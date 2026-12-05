@@ -61,25 +61,20 @@ pub struct Workers {
     pub rotary_txs: Option<Vec<Sender<ExtractTask>>>,
     parallel_in_flight: Vec<WorkerInFlight>,
     rotary_in_flight: Option<Vec<WorkerInFlight>>,
-    fanout: crate::cli::FanoutExperiment,
 }
 
 impl Workers {
-    /// Spawns the parallel worker pool (with io_uring enabled unless disabled by experiment) and optional rotary pool (standard POSIX).
+    /// Spawns the parallel worker pool and optional rotary pool (standard POSIX).
     pub fn spawn(
         plan: &WorkerPlan,
         budget: &MemoryBudget,
         root: &Arc<RootDir>,
         ops: &Arc<OpCounters>,
-        io_uring_exp: crate::cli::IoUringExperiment,
-        fanout_exp: crate::cli::FanoutExperiment,
     ) -> Self {
-        let enable_io_uring = io_uring_exp != crate::cli::IoUringExperiment::Off;
         let (parallel_pool, parallel_txs) = WorkerPool::spawn(
             plan.parallel,
             budget.parallel_channel_depth,
             Arc::clone(root),
-            enable_io_uring,
             Arc::clone(ops),
         );
 
@@ -88,7 +83,6 @@ impl Workers {
                 plan.rotary,
                 budget.rotary_channel_depth,
                 Arc::clone(root),
-                false, // sequential POSIX writes
                 Arc::clone(ops),
             );
             (Some(pool), Some(txs))
@@ -117,7 +111,6 @@ impl Workers {
             rotary_txs,
             parallel_in_flight,
             rotary_in_flight,
-            fanout: fanout_exp,
         }
     }
 
@@ -161,34 +154,12 @@ impl Workers {
         let (prof, worker_index) = match profile {
             MountIoProfile::Sequential if self.rotary_txs.is_some() => {
                 let num = self.rotary_txs.as_ref().unwrap().len();
-                let idx = if num <= 1 {
-                    0
-                } else {
-                    let k = match self.fanout {
-                        crate::cli::FanoutExperiment::One => 1,
-                        crate::cli::FanoutExperiment::Two => 2.min(num),
-                        crate::cli::FanoutExperiment::Four => 4.min(num),
-                        crate::cli::FanoutExperiment::All => num,
-                    };
-                    let file_name_hash = (path_hash as usize) % k;
-                    (parent_hash.wrapping_add(file_name_hash)) % num
-                };
+                let idx = if num <= 1 { 0 } else { parent_hash % num };
                 (MountIoProfile::Sequential, idx)
             }
             _ => {
                 let num = self.parallel_txs.len();
-                let idx = if num <= 1 {
-                    0
-                } else {
-                    let k = match self.fanout {
-                        crate::cli::FanoutExperiment::One => 1,
-                        crate::cli::FanoutExperiment::Two => 2.min(num),
-                        crate::cli::FanoutExperiment::Four => 4.min(num),
-                        crate::cli::FanoutExperiment::All => num,
-                    };
-                    let file_name_hash = (path_hash as usize) % k;
-                    (parent_hash.wrapping_add(file_name_hash)) % num
-                };
+                let idx = if num <= 1 { 0 } else { parent_hash % num };
                 (MountIoProfile::Parallel, idx)
             }
         };
@@ -327,14 +298,7 @@ mod tests {
             parallel: 4,
             rotary: 0,
         };
-        let workers = Workers::spawn(
-            &plan,
-            &budget,
-            &root,
-            &ops,
-            crate::cli::IoUringExperiment::Auto,
-            crate::cli::FanoutExperiment::One,
-        );
+        let workers = Workers::spawn(&plan, &budget, &root, &ops);
 
         let r1 = workers.route_for(MountIoProfile::Parallel, Path::new("usr/bin/cat"));
         let r2 = workers.route_for(MountIoProfile::Parallel, Path::new("usr/bin/ls"));
@@ -349,87 +313,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fanout_distribution_and_invariance() {
-        let dir = tempdir().unwrap();
-        let root = Arc::new(RootDir::open(dir.path()).unwrap());
-        let ops = Arc::new(OpCounters::default());
-        let budget = MemoryBudget::from_budget_bytes(32 * 1024 * 1024);
-        let plan = WorkerPlan {
-            parallel: 4,
-            rotary: 0,
-        };
-
-        // 1. Invariance: same path always gives exact same worker regardless of fanout mode
-        for &fanout in &[
-            crate::cli::FanoutExperiment::One,
-            crate::cli::FanoutExperiment::Two,
-            crate::cli::FanoutExperiment::Four,
-            crate::cli::FanoutExperiment::All,
-        ] {
-            let workers = Workers::spawn(
-                &plan,
-                &budget,
-                &root,
-                &ops,
-                crate::cli::IoUringExperiment::Auto,
-                fanout,
-            );
-            let path = Path::new("some/nested/file.txt");
-            let r1 = workers.route_for(MountIoProfile::Parallel, path);
-            let r2 = workers.route_for(MountIoProfile::Parallel, path);
-            assert_eq!(r1.worker_index, r2.worker_index);
-            assert_eq!(r1.path_hash, r2.path_hash);
-        }
-
-        // 2. fanout=1 gives identical worker to all files in the same parent
-        let w_one = Workers::spawn(
-            &plan,
-            &budget,
-            &root,
-            &ops,
-            crate::cli::IoUringExperiment::Auto,
-            crate::cli::FanoutExperiment::One,
-        );
-        let w0 = w_one
-            .route_for(MountIoProfile::Parallel, Path::new("flat/f_0.txt"))
-            .worker_index;
-        for i in 1..100 {
-            let p = format!("flat/f_{i}.txt");
-            assert_eq!(
-                w_one
-                    .route_for(MountIoProfile::Parallel, Path::new(&p))
-                    .worker_index,
-                w0
-            );
-        }
-
-        // 3. fanout=all spreads a 1000-file flat directory across all 4 workers with imbalance < 1.3
-        let w_all = Workers::spawn(
-            &plan,
-            &budget,
-            &root,
-            &ops,
-            crate::cli::IoUringExperiment::Auto,
-            crate::cli::FanoutExperiment::All,
-        );
-        let mut counts = [0usize; 4];
-        for i in 0..1000 {
-            let p = format!("huge_flat/f_{i}.txt");
-            let idx = w_all
-                .route_for(MountIoProfile::Parallel, Path::new(&p))
-                .worker_index;
-            counts[idx] += 1;
-        }
-        let max_c = *counts.iter().max().unwrap() as f64;
-        let mean_c = 1000.0 / 4.0;
-        let imbalance = max_c / mean_c;
-        assert!(
-            imbalance < 1.3,
-            "fanout=all imbalance was {imbalance:.2} (counts: {counts:?})"
-        );
-    }
-
-    #[test]
     fn test_workers_resolve_and_senders() {
         let dir = tempdir().unwrap();
         let root = Arc::new(RootDir::open(dir.path()).unwrap());
@@ -440,14 +323,7 @@ mod tests {
             parallel: 2,
             rotary: 1,
         };
-        let workers = Workers::spawn(
-            &plan,
-            &budget,
-            &root,
-            &ops,
-            crate::cli::IoUringExperiment::Auto,
-            crate::cli::FanoutExperiment::One,
-        );
+        let workers = Workers::spawn(&plan, &budget, &root, &ops);
 
         // big_file_sender index is 0
         let par_big = workers.big_file_sender(MountIoProfile::Parallel);
@@ -493,14 +369,7 @@ mod tests {
             parallel: 1,
             rotary: 1,
         };
-        let workers = Workers::spawn(
-            &plan,
-            &budget,
-            &root,
-            &ops,
-            crate::cli::IoUringExperiment::Auto,
-            crate::cli::FanoutExperiment::One,
-        );
+        let workers = Workers::spawn(&plan, &budget, &root, &ops);
 
         // Trigger failure in both parallel and rotary workers
         let blocker1 = dir.path().join("blocker_par");
@@ -551,12 +420,18 @@ mod tests {
         // Parallel error is returned first (preferred over rotary)
         let rec = workers.recorded_error().expect("must record error");
         assert!(rec.to_string().contains("blocker_par"));
-        assert_eq!(rec.raw_os_error(), Some(libc::ENOTDIR));
+        assert_eq!(
+            rec.raw_os_error(),
+            Some(rustix::io::Errno::NOTDIR.raw_os_error())
+        );
 
         // Next call yields the rotary error
         let rec2 = workers.recorded_error().expect("must record rotary error");
         assert!(rec2.to_string().contains("blocker_rot"));
-        assert_eq!(rec2.raw_os_error(), Some(libc::ENOTDIR));
+        assert_eq!(
+            rec2.raw_os_error(),
+            Some(rustix::io::Errno::NOTDIR.raw_os_error())
+        );
 
         // When both are consumed, resolve falls back to the original WorkerDisconnected
         assert!(matches!(

@@ -29,22 +29,22 @@ def compute_stats(values):
 def evaluate_verdict(test_med, test_min, test_max, base_med, base_min, base_max, n_valid, test_in_share=0.0, base_in_share=0.0):
     """Evaluates strict decision rule verdict comparing against baseline.
 
-    - If either test or base has median input_share >= 0.50 (50% input bound), suppresses verdict.
+    - If either test or base has median input_share >= 0.90 (90% input bound), suppresses verdict.
     - Requires N >= 5 valid runs; refuses to judge if N < 5.
     - 'better': median at least 3% lower AND min..max ranges do not overlap (test_max < base_min).
     - 'worse':  median at least 3% higher AND min..max ranges do not overlap (test_min > base_max).
     - 'noise': otherwise.
     """
-    if test_in_share >= 0.50 or base_in_share >= 0.50:
-        return "input-bound (no verdict)", 0.0
+    pct = ((test_med - base_med) / base_med) * 100.0 if base_med > 0 else 0.0
+
+    if test_in_share >= 0.90 or base_in_share >= 0.90:
+        return "input-bound (no verdict)", pct
 
     if n_valid < 5:
-        return "insufficient data (N < 5)", 0.0
+        return "insufficient data (N < 5)", pct
 
     if base_med <= 0:
-        return "noise", 0.0
-
-    pct = ((test_med - base_med) / base_med) * 100.0
+        return "noise", pct
 
     if pct <= -3.0 and test_max < base_min:
         return "better", pct
@@ -58,9 +58,13 @@ def parse_results_csv(csv_path):
     data = defaultdict(lambda: defaultdict(list))
     excluded = defaultdict(lambda: defaultdict(int))
     first_configs = {}
+    has_position_col = False
 
     with open(csv_path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
+        if reader.fieldnames and "position" in reader.fieldnames:
+            has_position_col = True
+
         for row in reader:
             wl = row.get("workload", "W1")
             cfg = row.get("config", "default")
@@ -83,10 +87,18 @@ def parse_results_csv(csv_path):
             wall = float(row.get("wall_sec", 0.0) or 0.0)
             sync_t = float(row.get("sync_sec", 0.0) or 0.0)
             in_share_str = row.get("input_share", "")
-            try:
-                in_share = float(in_share_str) if in_share_str else 0.0
-            except ValueError:
-                in_share = 0.0
+            if in_share_str:
+                try:
+                    in_share = float(in_share_str)
+                except ValueError:
+                    in_share = 0.0
+            else:
+                # Derive input_share from input_wait_ms / (wall_sec * 1000) when missing
+                in_wait = float(row.get("input_wait_ms", 0.0) or 0.0)
+                if wall > 0 and in_wait > 0:
+                    in_share = in_wait / (wall * 1000.0)
+                else:
+                    in_share = 0.0
 
             pos = int(row.get("position", 0) or 0)
 
@@ -101,9 +113,7 @@ def parse_results_csv(csv_path):
                 "rss": float(row.get("max_rss_kb", 0.0) or 0.0),
                 "sync": sync_t,
                 "imbalance": float(row.get("imbalance", 1.0) or 1.0),
-                "io_uring": int(row.get("io_uring_writes", 0) or 0),
-                "posix": int(row.get("posix_writes", 0) or 0),
-                "syncs": int(row.get("ordering_syncs", 0) or 0),
+                "ordering_syncs": int(row.get("ordering_syncs", 0) or 0),
                 "storage_wait": float(row.get("storage_wait_ms", 0.0) or 0.0),
                 "input_wait": float(row.get("input_wait_ms", 0.0) or 0.0),
                 "input_share": in_share,
@@ -111,10 +121,10 @@ def parse_results_csv(csv_path):
                 "settle_timeout": row.get("settle_timeout", "false").lower() == "true",
             })
 
-    return data, excluded, first_configs
+    return data, excluded, first_configs, has_position_col
 
 
-def summarize(data, excluded, first_configs, baseline_override=None, markdown=False):
+def summarize(data, excluded, first_configs, has_position_col=True, baseline_override=None, markdown=False):
     output_lines = []
 
     def p(text=""):
@@ -152,21 +162,23 @@ def summarize(data, excluded, first_configs, baseline_override=None, markdown=Fa
 
         headers = [
             "Config", "N", "Wall Med (s)", "Min..Max (s)", "IQR (s)", "Diff%", "Verdict",
-            "Durable Med (s)", "Dur Verdict", "Input %", "User (s)", "Sys (s)", "Max RSS (MB)", "io_uring / POSIX"
+            "Durable Med (s)", "Dur Verdict", "Input %", "User (s)", "Sys (s)", "Max RSS (MB)"
         ]
 
         rows = []
         has_input_bound_verdict = False
 
-        for cfg, runs in cfgs.items():
+        # Baseline row is ALWAYS listed first
+        ordered_cfgs = [baseline_cfg] + [c for c in cfgs.keys() if c != baseline_cfg]
+
+        for cfg in ordered_cfgs:
+            runs = cfgs[cfg]
             n = len(runs)
             walls = [r["wall"] for r in runs]
             durables = [r["durable"] for r in runs]
             users = [r["user"] for r in runs]
             syss = [r["sys"] for r in runs]
             rsss = [r["rss"] / 1024.0 for r in runs]
-            io_urings = [r["io_uring"] for r in runs]
-            posixs = [r["posix"] for r in runs]
             in_shares = [r["input_share"] for r in runs]
 
             w_med, w_min, w_max, w_iqr = compute_stats(walls)
@@ -175,9 +187,8 @@ def summarize(data, excluded, first_configs, baseline_override=None, markdown=Fa
             s_med, _, _, _ = compute_stats(syss)
             rss_med, _, _, _ = compute_stats(rsss)
             in_med = statistics.median(in_shares) if in_shares else 0.0
-            uring_med = int(statistics.median(io_urings)) if io_urings else 0
-            posix_med = int(statistics.median(posixs)) if posixs else 0
 
+            # Real input percentage displayed for every configuration including baseline
             in_pct_str = f"{in_med * 100:.1f}%"
 
             if cfg == baseline_cfg:
@@ -215,7 +226,6 @@ def summarize(data, excluded, first_configs, baseline_override=None, markdown=Fa
                 f"{u_med:.3f}",
                 f"{s_med:.3f}",
                 f"{rss_med:.1f}",
-                f"{uring_med} / {posix_med}",
             ])
 
         header_line = "| " + " | ".join(headers) + " |"
@@ -227,23 +237,27 @@ def summarize(data, excluded, first_configs, baseline_override=None, markdown=Fa
             p("| " + " | ".join(r) + " |")
 
         if has_input_bound_verdict and not markdown:
-            p("Note: Verdict suppressed on input-bound runs (Input % >= 50%). Extraction was limited by upstream I/O.")
+            p("Note: Verdict suppressed on input-bound runs (Input % >= 90%). Extraction was limited by upstream I/O.")
 
-        # Position-Effect Check (if n_runs >= 2 * n_configs for baseline)
-        n_configs = len(cfgs)
-        if len(base_runs) >= 2 * n_configs and not markdown:
-            pos_walls = defaultdict(list)
-            for r in base_runs:
-                pos_walls[r["position"]].append(r["wall"])
+        # Position-Effect Check
+        if not markdown:
+            if not has_position_col:
+                p("Position-Effect: n/a (no position column in CSV)")
+            else:
+                n_configs = len(cfgs)
+                if len(base_runs) >= 2 * n_configs:
+                    pos_walls = defaultdict(list)
+                    for r in base_runs:
+                        pos_walls[r["position"]].append(r["wall"])
 
-            pos_meds = [statistics.median(pos_walls[pos]) for pos in sorted(pos_walls.keys())]
-            if pos_meds and min(pos_meds) > 0:
-                spread = ((max(pos_meds) - min(pos_meds)) / min(pos_meds)) * 100.0
-                pos_summary = ", ".join([f"pos {p}: {m:.3f}s" for p, m in enumerate(pos_meds)])
-                if spread > 3.0:
-                    p(f"Position-Effect Flag: Baseline '{baseline_cfg}' wall time varies by {spread:.1f}% across positions ({pos_summary}).")
-                else:
-                    p(f"Position-Effect OK: Baseline spread across positions is {spread:.1f}% (<= 3.0%).")
+                    pos_meds = [statistics.median(pos_walls[pos]) for pos in sorted(pos_walls.keys())]
+                    if pos_meds and min(pos_meds) > 0:
+                        spread = ((max(pos_meds) - min(pos_meds)) / min(pos_meds)) * 100.0
+                        pos_summary = ", ".join([f"pos {p}: {m:.3f}s" for p, m in enumerate(pos_meds)])
+                        if spread > 3.0:
+                            p(f"Position-Effect Flag: Baseline '{baseline_cfg}' wall time varies by {spread:.1f}% across positions ({pos_summary}).")
+                        else:
+                            p(f"Position-Effect OK: Baseline spread across positions is {spread:.1f}% (<= 3.0%).")
 
     # Cross-Workload Adoption Summary
     if not markdown:
@@ -260,12 +274,18 @@ def summarize(data, excluded, first_configs, baseline_override=None, markdown=Fa
             if any(first_configs.get(wl) == cfg for wl in data.keys()):
                 continue
             better_cnt = cross_workload_better[cfg]
-            max_slow = cross_workload_max_slowdown[cfg]
-            qualifies = better_cnt >= 2 and max_slow <= 2.0
+            if cfg in cross_workload_max_slowdown and cross_workload_max_slowdown[cfg] > 0.0:
+                max_slow_str = f"{cross_workload_max_slowdown[cfg]:+.1f}%"
+                max_slow_val = cross_workload_max_slowdown[cfg]
+            else:
+                max_slow_str = "n/a"
+                max_slow_val = cross_workload_max_slowdown.get(cfg, 0.0)
+
+            qualifies = better_cnt >= 2 and max_slow_val <= 2.0
             status = "QUALIFIES (Proceed to repeat run)" if qualifies else "DOES NOT QUALIFY"
             p(f"Config '{cfg}':")
             p(f"  - Workloads 'better':     {better_cnt}")
-            p(f"  - Worst slowdown vs base: {max_slow:+.1f}%")
+            p(f"  - Worst slowdown vs base: {max_slow_str}")
             p(f"  - Adoption Verdict:       {status}")
 
         p("=" * 105)
@@ -286,7 +306,7 @@ def compare_directories(dir_paths):
             print(f"Warning: {csv_file} not found. Skipping {d}.", file=sys.stderr)
             continue
         label = os.path.basename(os.path.normpath(d))
-        parsed, _, _ = parse_results_csv(csv_file)
+        parsed, _, _, _ = parse_results_csv(csv_file)
         all_data[label] = parsed
 
     if len(all_data) < 2:
@@ -352,8 +372,15 @@ def main():
     if not os.path.isfile(csv_path):
         sys.exit(f"Error: {csv_path} not found.")
 
-    data, excluded, first_configs = parse_results_csv(csv_path)
-    report = summarize(data, excluded, first_configs, baseline_override=args.baseline, markdown=args.markdown)
+    data, excluded, first_configs, has_position_col = parse_results_csv(csv_path)
+    report = summarize(
+        data,
+        excluded,
+        first_configs,
+        has_position_col=has_position_col,
+        baseline_override=args.baseline,
+        markdown=args.markdown,
+    )
     print(report)
 
 

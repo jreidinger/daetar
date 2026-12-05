@@ -1,0 +1,41 @@
+=== Environment Information ===
+Date:              Fri Dec  4 11:47:53 AM UTC 2026
+Kernel:            Linux 7.3.5-2-default
+Architecture:      x86_64
+CPU Model:         AMD Ryzen 5 7600 6-Core Processor
+CPU Cores:         12
+Total RAM:         32507496 kB
+Target Directory:  /data-fast/jreidinger/test_container/tmp/
+Target Execution:  /data-fast/jreidinger/test_container/tmp//daetar_perf_run
+Target Source:     /dev/nvme0n1p4
+Target Filesystem: ext4
+Target Options:    rw,relatime
+Archive Source:    tmpfs (tmpfs)
+Rotational Disk:   0 (0=SSD/NVMe, 1=HDD)
+Cold Cache Policy: true
+Position Rotate:   true
+Warmup Rounds:     1
+Settle Sleep:      2s
+
+=== Workload Read Throughput ===
+Workload [W1]: sequential read speed = 14196.5 MB/s
+Workload [W3]: sequential read speed = 9380.6 MB/s
+Workload [W6]: sequential read speed = 10458.7 MB/s
+
+=== Configured Binaries ===
+Config [prejail]:
+  Binary:     ./tmp/daetar-prejail/target/release/daetar
+  Commit:     4320a86
+  Version:    daetar 0.1.0
+  Experiment: none
+Config [head]:
+  Binary:     ./target/release/daetar
+  Commit:     1bf849b
+  Version:    daetar 0.1.0
+  Experiment: none
+Config [head-nopar]:
+  Binary:     ./target/release/daetar
+  Commit:     1bf849b
+  Version:    daetar 0.1.0
+  Experiment: reader_ensure_parent=off
+===============================

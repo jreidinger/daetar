@@ -60,8 +60,6 @@ pub struct WorkerStats {
     pub files_handled: u64,
     pub symlinks_created: u64,
     pub bytes_written: u64,
-    pub io_uring_writes: u64,
-    pub posix_writes: u64,
     pub parent_dir_cache_hits: u64,
     pub parent_dir_cache_misses: u64,
 }
@@ -136,9 +134,6 @@ pub struct ExtractionStats {
 
     pub input_meter: Option<Arc<InputMeter>>,
 
-    /// Active non-default benchmark experiments
-    pub experiment_desc: Option<String>,
-
     /// Worker threads actually used.
     pub workers: WorkerPlan,
 
@@ -186,7 +181,6 @@ impl ExtractionStats {
             reader_parent_cache_misses: 0,
 
             input_meter: None,
-            experiment_desc: None,
 
             workers: WorkerPlan::default(),
 
@@ -226,9 +220,6 @@ impl ExtractionStats {
         let _ = writeln!(out, "Active Mounts:          {}", mount_summary);
         let _ = writeln!(out, "Memory Budget:          {}", memory_limit_desc);
         let _ = writeln!(out, "Worker Threads:         {}", workers_summary);
-        if let Some(ref exp) = self.experiment_desc {
-            let _ = writeln!(out, "Experiment:             {}", exp);
-        }
 
         let _ = writeln!(out, "\nPhase Durations:");
         let _ = writeln!(out, "  Discovery & Setup:    {:?}", self.discovery_duration);
@@ -313,9 +304,6 @@ impl ExtractionStats {
                 1.0
             };
 
-            let total_uring: u64 = self.worker_reports.iter().map(|w| w.io_uring_writes).sum();
-            let total_posix: u64 = self.worker_reports.iter().map(|w| w.posix_writes).sum();
-
             let worker_hits: u64 = self
                 .worker_reports
                 .iter()
@@ -335,12 +323,7 @@ impl ExtractionStats {
             );
             let _ = writeln!(
                 out,
-                "  Write Backend:        {} io_uring, {} POSIX (single-chunk files always use POSIX)",
-                total_uring, total_posix
-            );
-            let _ = writeln!(
-                out,
-                "  Parent Dir Cache:     Reader: {} hits / {} misses; Workers: {} hits / {} misses",
+                "  Parent Dir Cache:     Reader (symlinks/large): {} hits / {} misses; Workers: {} hits / {} misses",
                 self.reader_parent_cache_hits,
                 self.reader_parent_cache_misses,
                 worker_hits,

@@ -178,24 +178,37 @@ mod tests {
 
     #[test]
     fn test_io_variant() {
-        let os_err = io::Error::from_raw_os_error(libc::ENOENT);
+        let os_err = io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
         let err = Error::io("create file", Some(PathBuf::from("a/b")), os_err);
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::NOENT.raw_os_error())
+        );
         assert_eq!(
             err.to_string(),
             format!(
                 "create file 'a/b': {}",
-                io::Error::from_raw_os_error(libc::ENOENT)
+                io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error())
             )
         );
 
-        let err_no_path = Error::io("fchown", None, io::Error::from_raw_os_error(libc::EPERM));
+        let err_no_path = Error::io(
+            "fchown",
+            None,
+            io::Error::from_raw_os_error(rustix::io::Errno::PERM.raw_os_error()),
+        );
         assert_eq!(err_no_path.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(err_no_path.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            err_no_path.raw_os_error(),
+            Some(rustix::io::Errno::PERM.raw_os_error())
+        );
         assert_eq!(
             err_no_path.to_string(),
-            format!("fchown: {}", io::Error::from_raw_os_error(libc::EPERM))
+            format!(
+                "fchown: {}",
+                io::Error::from_raw_os_error(rustix::io::Errno::PERM.raw_os_error())
+            )
         );
 
         let err_with_path = err_no_path.with_path(PathBuf::from("x/y"));
@@ -203,7 +216,7 @@ mod tests {
             err_with_path.to_string(),
             format!(
                 "fchown 'x/y': {}",
-                io::Error::from_raw_os_error(libc::EPERM)
+                io::Error::from_raw_os_error(rustix::io::Errno::PERM.raw_os_error())
             )
         );
     }
@@ -324,18 +337,21 @@ mod tests {
         let err = Error::io(
             "mkdir",
             Some(PathBuf::from("a/b")),
-            io::Error::from_raw_os_error(libc::EACCES),
+            io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error()),
         );
         let prefixed = err.prefix_context("step 1");
         assert_eq!(
             prefixed.to_string(),
             format!(
                 "step 1: mkdir 'a/b': {}",
-                io::Error::from_raw_os_error(libc::EACCES)
+                io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error())
             )
         );
         assert_eq!(prefixed.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(prefixed.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(
+            prefixed.raw_os_error(),
+            Some(rustix::io::Errno::ACCESS.raw_os_error())
+        );
 
         let other = Error::InvalidArgument("arg".to_string());
         let other_prefixed = other.prefix_context("step 1");

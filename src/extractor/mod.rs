@@ -102,14 +102,7 @@ impl<'a> Extractor<'a> {
         let plan = WorkerPlan::detect(self.cli, self.mount_table);
         self.stats.workers = plan;
 
-        let workers = Workers::spawn(
-            &plan,
-            self.budget,
-            &root,
-            &self.stats.ops,
-            self.cli.experiment.io_uring,
-            self.cli.experiment.fanout,
-        );
+        let workers = Workers::spawn(&plan, self.budget, &root, &self.stats.ops);
         let mut session = ExtractSession::new(
             self.cli,
             self.budget,
@@ -182,7 +175,6 @@ mod tests {
             workers: Some(2),
             io_profile: crate::cli::IoProfileMode::Auto,
             stats: false,
-            experiment: crate::cli::Experiment::default(),
         };
 
         let budget = MemoryBudget::compute(&cli.memory_limit).unwrap();
@@ -191,14 +183,7 @@ mod tests {
         let mount_table = MountTable::discover(&cli.target, cli.io_profile).unwrap();
         let plan = WorkerPlan::detect(&cli, &mount_table);
         let ops = Arc::new(crate::stats::OpCounters::default());
-        let workers = Workers::spawn(
-            &plan,
-            &budget,
-            &root,
-            &ops,
-            cli.experiment.io_uring,
-            cli.experiment.fanout,
-        );
+        let workers = Workers::spawn(&plan, &budget, &root, &ops);
         let mut stats = ExtractionStats::new();
 
         let mut session = ExtractSession::new(

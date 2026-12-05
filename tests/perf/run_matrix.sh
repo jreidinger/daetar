@@ -26,8 +26,8 @@ print_help() {
 Usage: $0 [OPTIONS]
 
 Options:
-    --config NAME=BINARY[:EXP] Repeatable configuration spec (e.g. --config prejail=/path/daetar-prejail --config head=target/release/daetar)
-                               Short names supported as shortcuts for default binary: default, io_uring_off, fanout_2, large_double, reader_ensure_parent_off
+    --config NAME=BINARY       Repeatable configuration spec (e.g. --config baseline=/path/daetar-baseline --config candidate=target/release/daetar)
+                               If not specified, defaults to current release binary ('default')
     --workloads "W1 W2 ..."    Space-separated workload names (default: W1)
     --runs N                   Number of measured interleaved runs per config (default: 7)
     --warmup N                 Number of unmeasured warm-up rounds per config (default: 1)
@@ -81,7 +81,7 @@ done
 
 # If no configs specified, default to baseline shortcut
 if [[ ${#CONFIG_SPECS[@]} -eq 0 ]]; then
-    CONFIG_SPECS=("default" "io_uring_off" "fanout_2" "large_double" "reader_ensure_parent_off")
+    CONFIG_SPECS=("default")
 fi
 
 # If --cold specified, verify root privileges immediately
@@ -103,26 +103,15 @@ declare -A BIN_SUPPORTS_WORKERS
 declare -A BIN_VERSIONS
 
 for spec in "${CONFIG_SPECS[@]}"; do
-    if [[ "${spec}" =~ ^([^=]+)=([^:]+)(:(.*))?$ ]]; then
+    if [[ "${spec}" =~ ^([^=]+)=(.+)$ ]]; then
         cfg_name="${BASH_REMATCH[1]}"
         cfg_bin="${BASH_REMATCH[2]}"
-        cfg_exp="${BASH_REMATCH[4]:-}"
+    elif [[ "${spec}" == "default" ]]; then
+        cfg_name="default"
+        cfg_bin="${DEFAULT_BIN}"
     else
         cfg_name="${spec}"
         cfg_bin="${DEFAULT_BIN}"
-        case "${spec}" in
-            default)                  cfg_exp="" ;;
-            io_uring_off)             cfg_exp="io_uring=off" ;;
-            fanout_2)                 cfg_exp="fanout=2" ;;
-            fanout_4)                 cfg_exp="fanout=4" ;;
-            fanout_all)               cfg_exp="fanout=all" ;;
-            large_sync)               cfg_exp="large=sync" ;;
-            large_no_fadvise)         cfg_exp="large=no-fadvise" ;;
-            large_sync_range)         cfg_exp="large=sync-range" ;;
-            large_double)             cfg_exp="large=double" ;;
-            reader_ensure_parent_off) cfg_exp="reader_ensure_parent=off" ;;
-            *)                        cfg_exp="${spec}" ;;
-        esac
     fi
 
     if [[ ! -x "${cfg_bin}" ]]; then
@@ -130,7 +119,7 @@ for spec in "${CONFIG_SPECS[@]}"; do
         exit 1
     fi
 
-    CONFIGS_PARSED+=("${cfg_name}|${cfg_bin}|${cfg_exp}")
+    CONFIGS_PARSED+=("${cfg_name}|${cfg_bin}")
 
     # Probe binary capabilities and commit
     if [[ -z "${BIN_COMMITS[${cfg_bin}]:-}" ]]; then
@@ -281,12 +270,11 @@ ENV_FILE="${RESULTS_DIR}/environment.txt"
     echo ""
     echo "=== Configured Binaries ==="
     for item in "${CONFIGS_PARSED[@]}"; do
-        IFS='|' read -r c_name c_bin c_exp <<< "${item}"
+        IFS='|' read -r c_name c_bin <<< "${item}"
         echo "Config [${c_name}]:"
         echo "  Binary:     ${c_bin}"
         echo "  Commit:     ${BIN_COMMITS[${c_bin}]}"
         echo "  Version:    ${BIN_VERSIONS[${c_bin}]}"
-        echo "  Experiment: ${c_exp:-none}"
     done
     echo "==============================="
 } > "${ENV_FILE}"
@@ -294,7 +282,7 @@ ENV_FILE="${RESULTS_DIR}/environment.txt"
 echo "Recorded environment metadata to ${ENV_FILE}"
 
 CSV_FILE="${RESULTS_DIR}/results.csv"
-echo "config,config_desc,commit,workload,scale,workers,position,warmup,run_idx,exit_code,wall_sec,user_sec,sys_sec,max_rss_kb,sync_sec,imbalance,io_uring_writes,posix_writes,ordering_syncs,storage_wait_ms,input_wait_ms,input_share,settle_sec,settle_timeout,archive_mb_s,archive_fs,target_fs,matrix_id,verified" > "${CSV_FILE}"
+echo "config,config_desc,commit,workload,scale,workers,position,warmup,run_idx,exit_code,wall_sec,user_sec,sys_sec,max_rss_kb,sync_sec,imbalance,ordering_syncs,storage_wait_ms,input_wait_ms,input_share,settle_sec,settle_timeout,archive_mb_s,archive_fs,target_fs,matrix_id,verified" > "${CSV_FILE}"
 
 failed_runs_count=0
 TOTAL_ROUNDS=$(( WARMUP + RUNS ))
@@ -330,7 +318,7 @@ for (( round=1; round<=TOTAL_ROUNDS; round++ )); do
             fi
 
             item="${CONFIGS_PARSED[${idx}]}"
-            IFS='|' read -r c_name c_bin c_exp <<< "${item}"
+            IFS='|' read -r c_name c_bin <<< "${item}"
 
             log_file="${RESULTS_DIR}/${c_name}_${wl}_round${round}_pos${p}.log"
             mem_sample_csv="${RESULTS_DIR}/${c_name}_${wl}_round${round}_pos${p}_mem.csv"
@@ -380,9 +368,6 @@ for (( round=1; round<=TOTAL_ROUNDS; round++ )); do
             if [[ -n "${WORKERS}" ]] && [[ "${BIN_SUPPORTS_WORKERS[${c_bin}]}" == "true" ]]; then
                 extra_args+=("--workers" "${WORKERS}")
             fi
-            if [[ -n "${c_exp}" ]]; then
-                extra_args+=("--experiment" "${c_exp}")
-            fi
 
             # Start background memory sampler using setsid for clean process group kill
             echo "timestamp_ms,dirty_kb,writeback_kb" > "${mem_sample_csv}"
@@ -417,7 +402,7 @@ with open(sys.argv[1], 'w') as f:
             kill -TERM -- "-${sampler_pid}" 2>/dev/null || kill -TERM "${sampler_pid}" 2>/dev/null || true
             wait "${sampler_pid}" 2>/dev/null || true
 
-            IFS=',' read -r retcode wall user sys_t rss sync_t imb uring posix syncs stor_wait in_wait in_share <<< "${run_output}"
+            IFS=',' read -r retcode wall user sys_t rss sync_t imb syncs stor_wait in_wait in_share <<< "${run_output}"
 
             # Verify extracted tree against generator's expected digest
             verified="true"
@@ -443,7 +428,7 @@ with open(sys.argv[1], 'w') as f:
             workers_val="${WORKERS:-auto}"
 
             # Write full record to CSV
-            echo "${c_name},${c_exp:-default},${c_commit},${wl},${SCALE},${workers_val},${p},${is_warmup},${run_label},${retcode},${wall},${user},${sys_t},${rss},${sync_t},${imb},${uring},${posix},${syncs},${stor_wait},${in_wait},${in_share},${settle_dur},${settle_timeout},${archive_speed},${archive_fstype},${target_fstype},${TIMESTAMP},${verified}" >> "${CSV_FILE}"
+            echo "${c_name},default,${c_commit},${wl},${SCALE},${workers_val},${p},${is_warmup},${run_label},${retcode},${wall},${user},${sys_t},${rss},${sync_t},${imb},${syncs},${stor_wait},${in_wait},${in_share},${settle_dur},${settle_timeout},${archive_speed},${archive_fstype},${target_fstype},${TIMESTAMP},${verified}" >> "${CSV_FILE}"
 
             tag=""
             if [[ "${is_warmup}" == true ]]; then tag=" [WARMUP]"; fi

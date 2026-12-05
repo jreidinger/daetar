@@ -1,0 +1,31 @@
+=== Environment Information ===
+Date:              Fri Dec  4 09:13:17 AM UTC 2026
+Kernel:            Linux 7.3.5-2-default
+Architecture:      x86_64
+CPU Model:         AMD Ryzen 5 7600 6-Core Processor
+CPU Cores:         12
+Total RAM:         32507496 kB
+Target Directory:  /data-fast/jreidinger/test_container/tmp/
+Target Source:     /dev/nvme0n1p4
+Target Filesystem: ext4
+Mount Options:     rw,relatime
+Rotational Disk:   0 (0=SSD/NVMe, 1=HDD)
+Cold Cache Policy: true
+
+=== Configured Binaries ===
+Config [prejail]:
+  Binary:     ./tmp/daetar-prejail/target/release/daetar
+  Commit:     4320a86
+  Version:    daetar 0.1.0
+  Experiment: none
+Config [head]:
+  Binary:     ./target/release/daetar
+  Commit:     1bf849b
+  Version:    daetar 0.1.0
+  Experiment: none
+Config [head-nopar]:
+  Binary:     ./target/release/daetar
+  Commit:     1bf849b
+  Version:    daetar 0.1.0
+  Experiment: reader_ensure_parent=off
+===============================

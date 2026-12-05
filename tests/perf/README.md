@@ -55,7 +55,7 @@ git worktree add ./tmp/daetar-prejail 4320a86
 (cd ./tmp/daetar-prejail && cargo build --release)
 # Binary available at: ./tmp/daetar-prejail/target/release/daetar
 ```
-*Note: Commit `4320a86` is **insecure** (follows symlinks out of the root), has a different CLI without `--experiment`, and lacks later bug fixes. A performance delta between `prejail` and `head` is an upper bound on jail cost, not an isolated single-variable measurement.*
+*Note: Commit `4320a86` is **insecure** (follows symlinks out of the root), has a different CLI without experiments, and lacks later bug fixes. A performance delta between `prejail` and `head` is an upper bound on jail cost, not an isolated single-variable measurement. The historical test code is preserved under tag `perf-experiments-2026-12`.*
 
 ---
 
@@ -72,86 +72,32 @@ All architectural decisions are evaluated strictly against the following pre-agr
    - The result repeats in a second independent matrix run; and
    - No other workload exhibits a slowdown greater than **2%**.
 4. **Tie Breaking (Ties go to simpler code):**
-   - **Q1:** The security jail remains unconditionally; `reader_ensure_parent=off` is adopted only if `better`.
-   - **Q2:** Drop `io_uring` (simplifying build and removing `unsafe`) unless `default` is `better`.
-   - **Q3:** Retain `sync` streaming; drop `fadvise` only if `no-fadvise` is not worse.
-   - **Q4:** Retain `fanout=1` (strict directory affinity) unless a fanout variant satisfies adoption.
+   - **Q1:** The security jail remains unconditionally; reader parent walk bypass is adopted only if `better`.
+   - **Q2:** Standard POSIX writes preferred (simplifying build and removing `unsafe`) unless async kernel ring is `better`.
+   - **Q3:** Retain `sync` streaming; drop cache evictions only if omitting them is not worse.
+   - **Q4:** Retain strict directory affinity ($k=1$) unless directory splitting satisfies adoption.
 
 ---
 
-## 5. Exact Recommended Reproduction Commands
+## 5. Comparing Two Builds
 
-*Execute on bare-metal hardware (e.g. openSUSE Tumbleweed with NVMe/XFS).*
-*Store workloads on tmpfs (`--perf-dir /dev/shm/perf`) to guarantee memory-speed input streaming (> 10 GB/s).*
+To evaluate performance changes between two binaries (e.g. comparing a feature branch against HEAD or an older release):
 
-### Q1: Jail Resolution Cost & Reader Parent Walk
 ```bash
-# 1. Microbenchmark comparing openat, openat2, and cached dir fd:
-cargo run --release --example jail_bench -- 200000 /dev/shm
-
-# 2. Macro benchmark on W1, W3, and W6 (3 configs -> 9 runs + 1 warmup):
+# Store archives on tmpfs (/dev/shm/perf) to ensure reads exceed 10 GB/s and drop_caches only clears target block caches:
 sudo ./tests/perf/run_matrix.sh \
-    --config prejail=./tmp/daetar-prejail/target/release/daetar \
-    --config head=./target/release/daetar \
-    --config head-nopar=./target/release/daetar:reader_ensure_parent=off \
-    --workloads "W1 W3 W6" \
-    --runs 9 \
+    --config baseline=/path/to/baseline_binary \
+    --config candidate=/path/to/candidate_binary \
+    --workloads "W1 W2 W3 W5" \
+    --runs 6 \
     --warmup 1 \
     --cold \
     --perf-dir /dev/shm/perf \
     --target-root /mnt/target
 ```
 
-### Q2: io_uring Retention vs POSIX Simplification
-```bash
-# 2 configs -> 10 runs + 1 warmup. Scale 0.25 for W4 (~5 GB fits in RAM):
-sudo ./tests/perf/run_matrix.sh \
-    --config default=./target/release/daetar \
-    --config io_uring_off=./target/release/daetar:io_uring=off \
-    --workloads "W4 W3 W1 W5" \
-    --scale 0.25 \
-    --runs 10 \
-    --warmup 1 \
-    --cold \
-    --perf-dir /dev/shm/perf \
-    --target-root /mnt/target
-```
-
-### Q3: Large-File Streaming Strategy
-```bash
-# 4 configs -> 8 runs + 1 warmup:
-sudo ./tests/perf/run_matrix.sh \
-    --config large_sync=./target/release/daetar:large=sync \
-    --config large_no_fadvise=./target/release/daetar:large=no-fadvise \
-    --config large_sync_range=./target/release/daetar:large=sync-range \
-    --config large_double=./target/release/daetar:large=double \
-    --workloads "W5 W3" \
-    --runs 8 \
-    --warmup 1 \
-    --cold \
-    --perf-dir /dev/shm/perf \
-    --target-root /mnt/target
-```
-
-### Q4: Directory-Affinity Fanout on Flat Directories
-```bash
-# 4 configs -> 8 runs + 1 warmup across worker thread counts:
-for w in 2 4 8 12; do
-    echo "=== Benchmarking Fanout with ${w} workers ==="
-    sudo ./tests/perf/run_matrix.sh \
-        --config default=./target/release/daetar:fanout=1 \
-        --config fanout_2=./target/release/daetar:fanout=2 \
-        --config fanout_4=./target/release/daetar:fanout=4 \
-        --config fanout_all=./target/release/daetar:fanout=all \
-        --workers "${w}" \
-        --workloads "W2 W1 W6 W3" \
-        --runs 8 \
-        --warmup 1 \
-        --cold \
-        --perf-dir /dev/shm/perf \
-        --target-root /mnt/target
-done
-```
+*Note on Historical Decisions:*
+The complete Q1–Q4 matrix results and architectural conclusions are documented in [`BENCHMARK.md`](../../BENCHMARK.md).
 
 ---
 
@@ -159,9 +105,9 @@ done
 
 ```bash
 # Generate summary with explicit baseline override:
-python3 ./tests/perf/summarize.py --dir /dev/shm/perf/results/<timestamp> --baseline head
+python3 ./tests/perf/summarize.py --dir /dev/shm/perf/results/<timestamp> --baseline baseline
 
-# Generate clean Markdown tables suitable for pasting into BENCHMARK.md:
+# Generate clean Markdown tables suitable for documentation:
 python3 ./tests/perf/summarize.py --dir /dev/shm/perf/results/<timestamp> --markdown
 
 # Compare two or more runs to detect environmental drift across runs:

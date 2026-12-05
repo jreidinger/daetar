@@ -10,7 +10,7 @@ Daetar sits at the end of a decompression pipeline (e.g., `zstd -d -T0 | daetar 
 
 * **Multi-Mount Topology & Longest-Prefix Routing:**
   Automatically inspects `/proc/self/mountinfo` and `/sys/block/<dev>/queue/` attributes to determine filesystem capabilities and storage types across all target mountpoints. Archive entry paths are routed via longest-prefix lookup:
-  * **Parallel Profile (NVMe, SSD, RAID 0):** Dispatches small files across a multi-threaded worker pool (`clamp(num_cpus / 2, 2, 16)`) with batched writes and optional `io_uring` submission.
+  * **Parallel Profile (NVMe, SSD, RAID 0):** Dispatches small files across a multi-threaded worker pool (`clamp(num_cpus / 2, 2, 16)`) with directory-affinity routing and vectored POSIX writes.
   * **Sequential Profile (Rotary HDD, NFS):** Throttles write concurrency to keep disk writes contiguous, preventing mechanical drive actuator seek thrashing.
 * **Pre-allocated 64 KiB Slab Buffer Pool:**
   Buffers in-flight small-file payloads into pre-allocated 64 KiB slabs capped at ~$2\times$ Big Buffer capacity. When worker queues reach capacity, the stream reader naturally blocks on `stdin`, exerting self-regulating upstream backpressure on decompressors without memory blowup.
@@ -24,7 +24,9 @@ Daetar sits at the end of a decompression pipeline (e.g., `zstd -d -T0 | daetar 
   * **Files:** Enforces exact kernel syscall ordering: `fchown` $\to$ `fchmod` $\to$ `fsetxattr` $\to$ `futimens` $\to$ `close`. Redundant `fchown` (for `root:root`) and `fchmod` (for standard modes) are safely bypassed when running as root with cleared umask.
   * **Directories:** Creates directories eagerly with permissive permissions (`0755`), deferring metadata application to stream EOF in **reverse depth order** (deepest subdirectories up to root), guaranteeing child writes never overwrite parent directory timestamps.
 * **Security & Tar Slip Protection:**
-  Archive paths are normalized lexically (a `..` escaping the target is a fatal error), and every filesystem access is then resolved *inside* `--target` with `openat2(RESOLVE_IN_ROOT)`, like a `chroot`. Archive symlinks such as `/bin -> usr/bin` or absolute links work, but can never lead outside the target; a symlink that dangles inside the root makes entries below it fail instead of being written somewhere else. This requires **Linux 5.6+**: without `openat2` daetar aborts at startup with an explanatory message, because a hand-written fallback would be a TOCTOU risk.
+  Archive paths are normalized lexically (a `..` escaping the target is a fatal error), and every filesystem access is then resolved *inside* `--target` with `openat2(RESOLVE_IN_ROOT)`, like a `chroot`. Archive symlinks such as `/bin -> usr/bin` or absolute links work, but can never lead outside the target; a symlink that dangles inside the root makes entries below it fail instead of being written somewhere else. This requires **Linux 5.6+**: without `openat2` daetar aborts at startup with an explanatory message, because a hand-written fallback would be a TOCTOU risk. On real bare-metal hardware, the directory jail introduces no measurable overhead on standard directory trees (as parent directories are cached once per worker and files are created with direct `openat`). Furthermore, the stream reader bypasses parent directory resolution for small regular files, resolving parents only for symlinks and large streaming files.
+* **Synchronous Large-File Streaming:**
+  Large multi-megabyte files bypass worker chunk queues to stream directly from `stdin` into the target file, pre-allocating contiguous extents with `fallocate` where supported and offloading final metadata application and `close()` to worker 0.
 * **Telemetry & Bottleneck Diagnostics (`--stats`):**
   Provides high-resolution phase timers, payload throughput breakdowns (small vs. large files), pipeline stall diagnostics (storage backpressure vs. upstream decompressor starvation), and atomic operation/syscall counters.
 
@@ -121,8 +123,7 @@ Pipeline Diagnostics:
 
 Worker Concurrency & Distribution:
   Files per Worker:     min 10750, median 10830, max 10920 (imbalance: 1.01x)
-  Write Backend:        3200 io_uring, 61772 POSIX (single-chunk files always use POSIX)
-  Parent Dir Cache:     Reader: 48920 hits / 16052 misses; Workers: 52100 hits / 12872 misses
+  Parent Dir Cache:     Reader (symlinks/large): 48920 hits / 16052 misses; Workers: 52100 hits / 12872 misses
 
 Ordering Synchronization:
   Ordering Barriers:    0 (0ns)
@@ -202,6 +203,12 @@ zstd -d -c -T0 /path/to/image.tar.zst | \
 * **Exit `1` (Extraction Failure):** Extraction failed due to an error (tar-slip attempt, corrupted archive header, I/O error, or dangling FAT symlink target). Formatted as `daetar: <error>` on `stderr`. Any warnings collected prior to the failure are printed first.
 * **Exit `2` (CLI Usage Error):** Invalid command-line options reported by the argument parser.
 * **Warnings:** Formatted as `daetar: warning: <message>` and written to `stderr`.
+
+---
+
+## Known Limitations
+
+* **Single-Worker Directory Affinity:** All entries within a single directory are assigned to the same worker thread (`parent_hash % num_workers`) to eliminate parent-directory lock contention (`i_rwsem`) and maximize parent-directory descriptor cache hits. A directory containing tens of thousands of files is therefore written serially by a single worker. In benchmarks, an artificial flat directory of 50,000 files (W2) took ~0.91 s with strict affinity versus ~0.60 s when spread over two workers (`benchmarks/2026-12-04-ryzen5-7600-nvme-ext4/q4`, 8 workers). For typical hierarchical OS images, the effect is estimated at a few percent or less, so this trade-off is accepted to avoid lock contention regressions on realistic directory trees. A hot-directory spillover (spreading entries only after a directory file count exceeds a threshold) is a possible future enhancement.
 
 ---
 

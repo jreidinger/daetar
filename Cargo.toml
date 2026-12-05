@@ -10,9 +10,7 @@ clap = { version = "4.5", features = ["derive"] }
 tar = "0.4"
 crossbeam-channel = "0.5"
 smallvec = { version = "1.13", features = ["union"] }
-libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "pipe"] }
-io-uring = { version = "0.7", features = ["bindgen"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
