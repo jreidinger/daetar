@@ -1,0 +1,23 @@
+	Command being timed: "bash -c set -o pipefail; zstd -d -c -T0 '/data-fast/jreidinger/test_container/test_tw_gnome.tar.zst' | tar -x -C '/home/jreidinger/test/daetar_bench_run'"
+	User time (seconds): 4.43
+	System time (seconds): 4.22
+	Percent of CPU this job got: 60%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:14.38
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 13696
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 5
+	Minor (reclaiming a frame) page faults: 2869
+	Voluntary context switches: 370258
+	Involuntary context switches: 9013
+	Swaps: 0
+	File system inputs: 9656
+	File system outputs: 8577720
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

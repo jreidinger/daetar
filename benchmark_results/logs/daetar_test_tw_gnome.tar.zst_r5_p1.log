@@ -1,0 +1,44 @@
+
+=== Daetar Extraction Statistics ===
+Target Root:            /home/jreidinger/test/daetar_bench_run
+Active Mounts:          2 (/home: [xfs, Sequential], /: [btrfs, Parallel])
+Memory Budget:          2048.0 MB (Big Buffer: 16.0 MB, Chunk Pool: 32.0 MB [512 chunks])
+Worker Threads:         6 Parallel, 3 Rotary
+
+Phase Durations:
+  Discovery & Setup:    58.220966ms
+  Stream Ingestion:     21.747062104s
+  Worker Pool Drain:    807.516µs
+  Deferred FAT Copies:  350ns
+  Directory Metadata:   123.476883ms
+  Total Elapsed:        21.999724443s
+
+Payload Breakdown:
+  Small Files (< 16.0MB):  64972 files (2665.17 MB, 66.1%)
+  Large Files (>= 16.0MB): 25 files (1366.16 MB, 134.9 MB/s, 33.9%)
+  Directories:          16049 created
+  Symlinks:             17051 created (0 resolved to FAT)
+  Total Extracted:      4031.33 MB (183.2 MB/s effective)
+
+Pipeline Diagnostics:
+  Waiting for input:    3.045025893s (14.0% of stream time - upstream / pipe)
+  Waiting for storage:  3.496141106s (16.1% of stream time - backpressure)
+
+Worker Concurrency & Distribution:
+  Files per Worker:     min 0, median 0, max 22885 (imbalance: 3.17x)
+  Write Backend:        0 io_uring, 64825 POSIX (single-chunk files always use POSIX)
+  Parent Dir Cache:     Reader: 68288 hits / 13760 misses; Workers: 55710 hits / 9262 misses
+
+Ordering Synchronization:
+  Ordering Barriers:    0 (0ns)
+
+Operation & Syscall Counters (attempted):
+  Files Created:        64997 (64997 direct O_CREAT|O_EXCL, 0 retried)
+  Write Operations:     64997
+  fchown Attempted:     81 (64916 skipped for root:root)
+  fchmod Attempted:     89 (64908 skipped for standard modes)
+  fsetxattr Attempted:  5
+  futimens Attempted:   64997
+  Hard Links Created:   7437
+====================================
+

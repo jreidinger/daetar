@@ -116,25 +116,53 @@ Operation & Syscall Counters (attempted):
 
 Standard end-to-end performance benchmarks comparing Daetar against GNU `tar` require cold Linux page cache flushes (`/proc/sys/vm/drop_caches`), which necessitate root privileges (`EUID == 0`).
 
-### Reproducing Outside Container (openSUSE Tumbleweed / Linux)
+### Measurement Concepts: Ready vs Durable Time
+
+Each benchmark run captures two critical deployment milestones:
+* **Ready Time:** Duration from pipeline start until the extractor process exits. At this point, all directory structures, files, symlinks, and metadata have been written to the kernel VFS and are immediately accessible via the OS page cache. Post-deployment steps (starting services, launching containers, compiling code) may begin. Ready time is **not** power-loss safe.
+* **Durable Time:** Ready time plus the duration of an immediate filesystem sync (`sync -f`). All dirty file data and filesystem journal transactions are flushed to physical storage media, guaranteeing durability across power loss.
+* **Sync Tail (`Durable - Ready`):** The time the kernel background writeback threads spent writing dirty pages remaining in RAM when the extractor exited. Daetar overlaps memory chunk ingestion with worker writes, intentionally allowing non-blocking completion without waiting for full writeback.
+
+### Reproducing on Bare-Metal Hardware (openSUSE Tumbleweed / Linux)
+
+The benchmark script supports testing multiple archives across multiple destination mount points (e.g. NVMe, SSD, HDD, or network mounts).
 
 ```bash
 # 1. Build release binary
 cargo build --release
 
-# 2. Run benchmark script with sudo
+# 2. Run real-world deployment benchmark (cold archive cache)
 sudo ./tests/benchmark.sh \
-    --tarball ./tmp/tensorflow-22.05.tar.zst \
-    --target /mnt/bench-target \
-    --bin ./target/release/daetar
+    --tarball /path/to/archive_A.tar.zst \
+    --tarball /path/to/archive_B.tar.zst \
+    --target /mnt/nvme/target \
+    --target /mnt/storage/target \
+    --runs 5 \
+    --warmup 1 \
+    --archive-cache cold \
+    --yes
+
+# 3. Optional: Run with pre-cached archive (isolating extraction from archive read)
+sudo ./tests/benchmark.sh \
+    --tarball /path/to/archive_A.tar.zst \
+    --tarball /path/to/archive_B.tar.zst \
+    --target /mnt/nvme/target \
+    --target /mnt/storage/target \
+    --runs 5 \
+    --warmup 1 \
+    --archive-cache warm \
+    --yes
 ```
 
-### Script Execution Flow
-1. Drops Linux page caches via `sync; echo 3 > /proc/sys/vm/drop_caches`.
-2. Measures GNU `tar` extraction under cold cache using `/usr/bin/time -v`.
-3. Drops page caches again.
-4. Measures Daetar extraction pipeline (`decompressor | daetar --target ... --stats`) under identical cold-cache conditions.
-5. Prints comparison table of elapsed wall-clock time, CPU utilization, and peak resident set size (RSS).
+### Script Execution & Safety Invariants
+1. **Safety Checks:** Requires targets to be designated benchmark directories with `.daetar_bench_marker`. Only subdirectories named `daetar_bench_run` are modified or wiped; critical root paths, homes, and repository trees are strictly rejected.
+2. **Decompressor Parity:** For compressed archives, benchmarks compare three configurations:
+   - `gnutar-int`: GNU `tar` invoking internal decompression flags (e.g. `--zstd`, `-z`).
+   - `gnutar-pipe`: Decompressor piped into GNU `tar` (`zstd -d -c -T0 FILE | tar -x -C TARGET`).
+   - `daetar`: Identical decompressor piped into Daetar (`zstd -d -c -T0 FILE | daetar --target TARGET --stats`).
+3. **Interleaved Position Rotation:** In round $r$, tools execute in rotated order (`r mod K`) so no extractor benefits from consistent position advantages.
+4. **Correctness Verification:** Generates normalized metadata manifests (`sha256` over permissions, sizes, mtimes, symlink targets). All extractors must yield identical manifests. Full file content hashing is supported via `--verify full`.
+5. **Statistical Report:** Automatically outputs Markdown tables comparing `ready` and `durable` medians, sync tails, CPU time, peak RSS, and dirty memory at exit against the baseline (`gnutar-pipe`), highlighting statistically significant differences outside the noise margin (>= 3% difference and non-overlapping min..max ranges).
 
 ---
 
